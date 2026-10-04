@@ -10,11 +10,17 @@
 #
 # 複数プロファイル(%USERPROFILE%\.claude-profiles\<name>\ を CLAUDE_CONFIG_DIR として
 # 使い分けている場合)は、プロファイルごとにアイコンを 1 つずつ表示する。
-# 設計: docs/design.md
+#
+# このスクリプトは常駐するので、直接実行すると終了するまで戻らない。
+# 常駐させるときは install-startup.ps1 -Start を使う。導入手順: AGENTS.md / 設計: docs/design.md
+#Requires -Version 7.0
 param(
     [int]$PollMinutes = 10,
-    [double[]]$NotifyThresholds = @(80, 95),
-    [object[]]$Profiles,
+    # 文字列で受ける: `pwsh -File ... -NotifyThresholds 80,95` では "80,95" という 1 個の文字列で届き、
+    # [double[]] だと 8095 と解釈されてしまうため。ConvertTo-ThresholdList で数値にする
+    [string[]]$NotifyThresholds = @('80', '95'),
+    # '名前=設定ディレクトリ' の並び。省略時は %USERPROFILE%\.claude-profiles を自動検出する
+    [string[]]$ClaudeProfile,
     [switch]$NoCodex,
     [switch]$LoadFunctionsOnly
 )
@@ -28,6 +34,121 @@ if (-not ('AiUsageTray.NativeMethods' -as [type])) {
     Add-Type -Namespace AiUsageTray -Name NativeMethods -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr handle);
 '@
+}
+
+# --- 起動オプションの解釈 ----------------------------------------------------
+# スタートアップのショートカットは `pwsh -File` で起動するので、配列の値は
+# カンマ区切りの 1 個の文字列として届く。どちらの渡し方でも同じ結果になるよう、ここで分ける。
+
+function ConvertTo-ThresholdList([string[]]$values) {
+    $list = @()
+    foreach ($v in @($values)) {
+        foreach ($part in ("$v" -split '[,\s]+')) {
+            if (-not $part) { continue }
+            $n = 0.0
+            if (-not [double]::TryParse($part, [System.Globalization.NumberStyles]::Float, [cultureinfo]::InvariantCulture, [ref]$n)) {
+                throw "NotifyThresholds は数値で指定してください: '$part'"
+            }
+            if ($n -le 0 -or $n -gt 100) { throw "NotifyThresholds は 0 より大きく 100 以下で指定してください: '$part'" }
+            $list += $n
+        }
+    }
+    @($list | Sort-Object -Unique)
+}
+
+function ConvertFrom-ClaudeProfileSpec([string[]]$specs, [string]$defaultConfigDir) {
+    $result = @()
+    foreach ($s in @($specs)) {
+        foreach ($part in ("$s" -split ',')) {
+            $part = $part.Trim()
+            if (-not $part) { continue }
+            $i = $part.IndexOf('=')
+            if ($i -le 0 -or $i -eq $part.Length - 1) {
+                throw "ClaudeProfile は '名前=設定ディレクトリ' の形で指定してください: '$part'"
+            }
+            $name = $part.Substring(0, $i).Trim()
+            $path = $part.Substring($i + 1).Trim().Trim('"').TrimEnd('\', '/')
+            # 名前はアイコンのラベルとキャッシュのファイル名に使う。codex / default は予約済み
+            if ($name -notmatch '^[A-Za-z0-9_-]+$' -or $name -in @('codex', 'default')) {
+                throw "ClaudeProfile の名前は英数字・ハイフン・アンダースコアで指定してください(codex と default は使えません): '$name'"
+            }
+            if (@($result | Where-Object Name -eq $name).Count -gt 0) { throw "ClaudeProfile の名前が重複しています: '$name'" }
+            # 既定の ~/.claude に CLAUDE_CONFIG_DIR を明示すると .claude.json の置き場所が変わるため、既定扱いにする
+            $isDefault = $defaultConfigDir -and
+                ([System.IO.Path]::GetFullPath($path).TrimEnd('\', '/') -ieq [System.IO.Path]::GetFullPath($defaultConfigDir).TrimEnd('\', '/'))
+            $result += [pscustomobject]@{ Name = $name; Provider = 'claude'; ConfigDir = if ($isDefault) { $null } else { $path } }
+        }
+    }
+    $result
+}
+
+function ConvertTo-TrayArgumentString([int]$PollMinutes, [string[]]$NotifyThresholds, [string[]]$ClaudeProfile, [bool]$NoCodex) {
+    # ショートカットに書き込む引数。指定されたものだけを、-File で正しく届く形にして並べる
+    $parts = @()
+    if ($PollMinutes -gt 0) { $parts += "-PollMinutes $PollMinutes" }
+    if ($NotifyThresholds) {
+        $parts += '-NotifyThresholds ' + ((ConvertTo-ThresholdList $NotifyThresholds | ForEach-Object { $_.ToString([cultureinfo]::InvariantCulture) }) -join ',')
+    }
+    if ($ClaudeProfile) {
+        $specs = ConvertFrom-ClaudeProfileSpec $ClaudeProfile $null | ForEach-Object { '{0}={1}' -f $_.Name, $_.ConfigDir }
+        $parts += '-ClaudeProfile "{0}"' -f ($specs -join ',')
+    }
+    if ($NoCodex) { $parts += '-NoCodex' }
+    $parts -join ' '
+}
+
+function ConvertFrom-TrayArgumentString([string]$arguments) {
+    # ショートカットの引数(ConvertTo-TrayArgumentString が書いた形)から、導入時の指定を読み戻す。
+    # 指定されていない項目は null(NoCodex は false)で返す
+    $file = [regex]::Match($arguments, '-File\s+"([^"]+)"')
+    $poll = [regex]::Match($arguments, '-PollMinutes\s+(\d+)')
+    $thresholds = [regex]::Match($arguments, '-NotifyThresholds\s+([\d.,]+)')
+    $profiles = [regex]::Match($arguments, '-ClaudeProfile\s+"([^"]*)"')
+    @{
+        ScriptPath       = if ($file.Success) { $file.Groups[1].Value } else { $null }
+        PollMinutes      = if ($poll.Success) { [int]$poll.Groups[1].Value } else { $null }
+        NotifyThresholds = if ($thresholds.Success) { @($thresholds.Groups[1].Value) } else { $null }
+        ClaudeProfile    = if ($profiles.Success) { @($profiles.Groups[1].Value) } else { $null }
+        NoCodex          = [bool]($arguments -match '(^|\s)-NoCodex(\s|$)')
+    }
+}
+
+function Merge-TrayOptions($previous, $given) {
+    # 入れ直しや更新で指定が消えないよう、今回指定されなかった項目は前回の指定を引き継ぐ。
+    # $previous が null(初回、または -Reset)なら、今回の指定だけを使う
+    $merged = @{
+        PollMinutes      = $given.PollMinutes
+        NotifyThresholds = $given.NotifyThresholds
+        ClaudeProfile    = $given.ClaudeProfile
+        NoCodex          = [bool]$given.NoCodex
+    }
+    if ($null -ne $previous) {
+        if (-not $merged.PollMinutes) { $merged.PollMinutes = $previous.PollMinutes }
+        if (-not $merged.NotifyThresholds) { $merged.NotifyThresholds = $previous.NotifyThresholds }
+        if (-not $merged.ClaudeProfile) { $merged.ClaudeProfile = $previous.ClaudeProfile }
+        if (-not $merged.NoCodex) { $merged.NoCodex = [bool]$previous.NoCodex }
+    }
+    $merged
+}
+
+# --- 常駐の確認 (install-startup.ps1 と doctor.ps1 から使う) -------------------
+
+function Get-TrayMutexName { 'Local\AiUsageTray' }
+
+function Test-TrayRunning {
+    # 起動方法によらず、常駐中ならこのミューテックスが存在する
+    $m = $null
+    if ([System.Threading.Mutex]::TryOpenExisting((Get-TrayMutexName), [ref]$m)) {
+        $m.Dispose()
+        return $true
+    }
+    $false
+}
+
+function Get-TrayProcess {
+    # `pwsh -File ...\ai-usage-tray.ps1` で起動された常駐プロセス(このプロセス自身は除く)
+    Get-CimInstance Win32_Process -Filter "Name='pwsh.exe'" |
+        Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match '-File\s+"?[^"]*ai-usage-tray\.ps1' }
 }
 
 # --- 表示の判定 --------------------------------------------------------------
@@ -221,13 +342,18 @@ function ConvertFrom-ClaudeUsageOutput([string]$stdout, [DateTimeOffset]$now) {
     $obj = $null
     if ($jsonLine) { try { $obj = $jsonLine | ConvertFrom-Json -ErrorAction Stop } catch { $obj = $null } }
     if ($null -eq $obj -or $null -eq $obj.result) {
-        return @{ Ok = $false; ErrorText = 'claude /usage の出力を解釈できません' }
+        return @{ Ok = $false; ErrorCode = 'unreadable-output'; ErrorText = 'claude /usage の出力を解釈できません' }
     }
     $model = if (-not $obj.is_error) { ConvertFrom-ClaudeUsageText ([string]$obj.result) $now } else { $null }
     if ($null -eq $model) {
         $first = @(([string]$obj.result) -split "`r?`n" | Where-Object { $_.Trim() }) | Select-Object -First 1
+        # サブスクリプションでログインしていない(未ログイン、または API キーで利用中)と、
+        # /usage は使用率の代わりに "Total cost: $0.0000 ..." という費用の表示を返す
+        if (-not $obj.is_error -and "$first" -match '^\s*Total cost') {
+            return @{ Ok = $false; ErrorCode = 'no-subscription-login'; ErrorText = 'サブスクリプションで未ログイン(claude で /login)' }
+        }
         if ($first -and $first.Length -gt 60) { $first = $first.Substring(0, 60) + '…' }
-        return @{ Ok = $false; ErrorText = ('使用率を取得できません: {0}' -f $first) }
+        return @{ Ok = $false; ErrorCode = 'unexpected-output'; ErrorText = ('使用率を取得できません: {0}' -f $first) }
     }
     @{ Ok = $true; Model = $model }
 }
@@ -256,13 +382,57 @@ function New-ClaudeUsageStartInfo([string]$claudeExe, [string]$configDir, [strin
     $psi
 }
 
-function Resolve-ClaudeExecutable {
-    $cmd = Get-Command claude -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($cmd) { return $cmd.Source }
-    $fallback = Join-Path $env:USERPROFILE '.local\bin\claude.exe'
-    if (Test-Path -LiteralPath $fallback) { return $fallback }
+# --- CLI の場所を探す --------------------------------------------------------
+
+function Select-CliCandidate([string[]]$paths) {
+    # npm が置く拡張子なしのシム(sh 用)は Windows では起動できないので除く。.exe を優先する
+    foreach ($ext in '.exe', '.cmd', '.bat') {
+        $hit = @($paths) | Where-Object { $_ -and [System.IO.Path]::GetExtension($_) -ieq $ext } | Select-Object -First 1
+        if ($hit) { return $hit }
+    }
     $null
 }
+
+function Initialize-FnmEnvironment {
+    # fnm で管理している Node.js に入れた CLI は、-NoProfile で起動すると PATH に無い。
+    # fnm があれば、このプロセスの中だけ環境を整える(1 回だけ)
+    if ($script:FnmInitialized) { return }
+    $script:FnmInitialized = $true
+    try {
+        if (-not (Get-Command fnm -CommandType Application -ErrorAction SilentlyContinue)) { return }
+        $fnmEnv = & fnm env --shell powershell 2>$null
+        if ($fnmEnv) {
+            $fnmEnv | Out-String -Stream | ForEach-Object {
+                try { Invoke-Expression $_ } catch {}
+            }
+        }
+    } catch {}
+}
+
+function Resolve-CliCommand([string]$name) {
+    if ($null -eq $script:CliPathCache) { $script:CliPathCache = @{} }
+    $cached = $script:CliPathCache[$name]
+    if ($cached) {
+        if (Test-Path -LiteralPath $cached) { return $cached }
+        $script:FnmInitialized = $false  # 覚えていた場所が消えた: 探し直す
+    }
+    $find = {
+        Select-CliCandidate @(Get-Command $name -CommandType Application -All -ErrorAction SilentlyContinue | ForEach-Object Source)
+    }
+    $path = & $find
+    if (-not $path) {
+        Initialize-FnmEnvironment
+        $path = & $find
+    }
+    if (-not $path -and $name -eq 'claude') {
+        $fallback = Join-Path $env:USERPROFILE '.local\bin\claude.exe'
+        if (Test-Path -LiteralPath $fallback) { $path = $fallback }
+    }
+    if ($path) { $script:CliPathCache[$name] = $path }
+    $path
+}
+
+function Resolve-ClaudeExecutable { Resolve-CliCommand 'claude' }
 
 function Get-DefaultClaudeProfiles([string]$ProfilesRoot) {
     # プロファイルの判定はファイルの有無だけで行い、中身は開かない
@@ -288,35 +458,15 @@ function Get-CodexProfile([string]$CodexHome) {
     @([pscustomobject]@{ Name = 'codex'; Provider = 'codex'; ConfigDir = $null })
 }
 
-$script:CodexExecutableCache = $null
-
-function Resolve-CodexExecutable {
-    if ($script:CodexExecutableCache -and
-        (Test-Path $script:CodexExecutableCache.NodeExe) -and
-        (Test-Path $script:CodexExecutableCache.CodexJs)) {
-        return $script:CodexExecutableCache
+function Get-TrayProfiles([string[]]$ClaudeProfile, [bool]$NoCodex, [string]$UserProfileDir) {
+    # トレイに表示するアカウントの一覧。doctor.ps1 も同じ関数で同じ一覧を得る
+    $claude = if ($ClaudeProfile) {
+        ConvertFrom-ClaudeProfileSpec $ClaudeProfile (Join-Path $UserProfileDir '.claude')
+    } else {
+        Get-DefaultClaudeProfiles -ProfilesRoot (Join-Path $UserProfileDir '.claude-profiles')
     }
-
-    # -NoProfile 起動だと fnm の PATH 設定が無く codex を解決できないことがあるので、
-    # fnm があれば一度だけ環境を整えてから探す
-    try {
-        $fnmEnv = & fnm env --use-on-cd --shell powershell 2>$null
-        if ($fnmEnv) {
-            $fnmEnv | Out-String -Stream | ForEach-Object {
-                try { Invoke-Expression $_ } catch {}
-            }
-        }
-    } catch {}
-
-    $cmd = Get-Command codex -ErrorAction SilentlyContinue
-    if ($null -eq $cmd) { return $null }
-    $basedir = Split-Path $cmd.Source -Parent
-    $nodeExe = Join-Path $basedir 'node.exe'
-    $codexJs = Join-Path $basedir 'node_modules\@openai\codex\bin\codex.js'
-    if (-not (Test-Path $nodeExe) -or -not (Test-Path $codexJs)) { return $null }
-
-    $script:CodexExecutableCache = [pscustomobject]@{ NodeExe = $nodeExe; CodexJs = $codexJs }
-    $script:CodexExecutableCache
+    $codex = if ($NoCodex) { @() } else { Get-CodexProfile -CodexHome (Join-Path $UserProfileDir '.codex') }
+    @($claude) + @($codex)
 }
 
 function Send-CodexRpc($stdin, [string]$json) {
@@ -340,12 +490,12 @@ function Wait-CodexRpcResponse($stdout, [int]$id, [int]$timeoutMs) {
 }
 
 function Invoke-CodexRateLimitsRpc {
-    $exe = Resolve-CodexExecutable
-    if ($null -eq $exe) { return @{ Ok = $false; ErrorText = 'codex コマンドが見つかりません' } }
+    $exe = Resolve-CliCommand 'codex'
+    if (-not $exe) { return @{ Ok = $false; ErrorCode = 'not-found'; ErrorText = 'codex コマンドが見つかりません' } }
 
+    # npm で入れた codex は .cmd のシムになる。.cmd も .exe と同じように起動できる
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
-    $psi.FileName = $exe.NodeExe
-    $psi.ArgumentList.Add($exe.CodexJs)
+    $psi.FileName = $exe
     $psi.ArgumentList.Add('app-server')
     $psi.ArgumentList.Add('--stdio')
     $psi.RedirectStandardInput = $true
@@ -359,7 +509,7 @@ function Invoke-CodexRateLimitsRpc {
     try {
         [void]$proc.Start()
     } catch {
-        return @{ Ok = $false; ErrorText = 'codex app-server の起動に失敗しました' }
+        return @{ Ok = $false; ErrorCode = 'start-failed'; ErrorText = 'codex app-server の起動に失敗しました' }
     }
 
     try {
@@ -371,19 +521,21 @@ function Invoke-CodexRateLimitsRpc {
         } | ConvertTo-Json -Compress -Depth 10
         Send-CodexRpc $proc.StandardInput $initReq
         $initResp = Wait-CodexRpcResponse $proc.StandardOutput 1 8000
-        if ($null -eq $initResp) { return @{ Ok = $false; ErrorText = 'codex app-server の初期化がタイムアウトしました' } }
+        if ($null -eq $initResp) { return @{ Ok = $false; ErrorCode = 'timed-out'; ErrorText = 'codex app-server の初期化がタイムアウトしました' } }
         Send-CodexRpc $proc.StandardInput (@{ method = 'initialized' } | ConvertTo-Json -Compress)
 
         $rlReq = @{ id = 2; method = 'account/rateLimits/read' } | ConvertTo-Json -Compress
         Send-CodexRpc $proc.StandardInput $rlReq
         $rlResp = Wait-CodexRpcResponse $proc.StandardOutput 2 8000
-        if ($null -eq $rlResp) { return @{ Ok = $false; ErrorText = 'account/rateLimits/read がタイムアウトしました' } }
+        if ($null -eq $rlResp) { return @{ Ok = $false; ErrorCode = 'timed-out'; ErrorText = 'account/rateLimits/read がタイムアウトしました' } }
         if ($rlResp.PSObject.Properties.Name -contains 'error') {
-            return @{ Ok = $false; ErrorText = ('codex エラー: {0}' -f $rlResp.error.message) }
+            # 未ログインや通信の失敗は、Codex がここでエラーとして返す
+            return @{ Ok = $false; ErrorCode = 'codex-error'; ErrorDetail = "$($rlResp.error.message)"; ErrorText = ('codex エラー: {0}' -f $rlResp.error.message) }
         }
         @{ Ok = $true; Data = $rlResp.result }
     } finally {
-        try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
+        # .cmd 経由だと cmd.exe の下に本体がぶら下がるので、子プロセスごと終了させる
+        try { if (-not $proc.HasExited) { $proc.Kill($true) } } catch {}
         $proc.Dispose()
     }
 }
@@ -408,7 +560,7 @@ function ConvertTo-UsageModelFromCodex($raw) {
 
 function Invoke-CodexUsageFetch {
     $rl = Invoke-CodexRateLimitsRpc
-    if (-not $rl.Ok) { return @{ Ok = $false; ErrorText = $rl.ErrorText } }
+    if (-not $rl.Ok) { return @{ Ok = $false; ErrorCode = $rl.ErrorCode; ErrorDetail = $rl.ErrorDetail; ErrorText = $rl.ErrorText } }
     @{ Ok = $true; Model = (ConvertTo-UsageModelFromCodex $rl.Data) }
 }
 
@@ -758,22 +910,16 @@ function New-ProfileTrayIcon($ctx, [int]$initialDelayMs) {
 
 function Start-UsageTray {
     $createdNew = $false
-    $mutex = [System.Threading.Mutex]::new($true, 'Local\AiUsageTray', [ref]$createdNew)
+    $mutex = [System.Threading.Mutex]::new($true, (Get-TrayMutexName), [ref]$createdNew)
     if (-not $createdNew) { return }  # 二重起動: 黙って終了
     try {
         $script:Config = @{
             PollMinutes      = $PollMinutes
-            NotifyThresholds = $NotifyThresholds
+            NotifyThresholds = [double[]]@(ConvertTo-ThresholdList $NotifyThresholds)
             CacheRoot        = Join-Path $env:LOCALAPPDATA 'ai-usage-tray'
         }
 
-        $profileDefs = if ($Profiles) {
-            $Profiles
-        } else {
-            $claudeProfiles = Get-DefaultClaudeProfiles -ProfilesRoot (Join-Path $env:USERPROFILE '.claude-profiles')
-            $codexProfiles = if ($NoCodex) { @() } else { Get-CodexProfile -CodexHome (Join-Path $env:USERPROFILE '.codex') }
-            @($claudeProfiles) + @($codexProfiles)
-        }
+        $profileDefs = Get-TrayProfiles $ClaudeProfile ([bool]$NoCodex) $env:USERPROFILE
 
         $index = 0
         $script:Contexts = foreach ($def in $profileDefs) {

@@ -18,6 +18,131 @@ Last 24h · 1336 requests · 3 sessions
 '@
 }
 
+Describe 'ConvertTo-ThresholdList' {
+    It 'pwsh -File 経由の "80,95"(1 個の文字列)を 2 つの数値に分ける' {
+        ConvertTo-ThresholdList @('80,95') | Should -Be @(80, 95)
+    }
+    It 'PowerShell 内から配列で渡しても同じ結果になる' {
+        ConvertTo-ThresholdList @('95', '80') | Should -Be @(80, 95)
+    }
+    It '1 個だけでも配列で返す' {
+        $r = @(ConvertTo-ThresholdList @('70'))
+        $r.Count | Should -Be 1
+        $r[0] | Should -Be 70
+    }
+    It '数値でない・範囲外の値はエラーにする(8095 のような誤解釈を黙って通さない)' {
+        { ConvertTo-ThresholdList @('abc') } | Should -Throw
+        { ConvertTo-ThresholdList @('8095') } | Should -Throw
+        { ConvertTo-ThresholdList @('0') } | Should -Throw
+    }
+}
+
+Describe 'ConvertFrom-ClaudeProfileSpec' {
+    It '名前=ディレクトリ をカンマ区切りの 1 文字列からも読む' {
+        $p = @(ConvertFrom-ClaudeProfileSpec @('work=D:\claude work,home=C:\x\') 'C:\Users\me\.claude')
+        $p.Name | Should -Be @('work', 'home')
+        $p[0].ConfigDir | Should -Be 'D:\claude work'
+        $p[1].ConfigDir | Should -Be 'C:\x'
+        $p[0].Provider | Should -Be 'claude'
+    }
+    It '既定の ~/.claude を指したら ConfigDir は null(CLAUDE_CONFIG_DIR を付けない)' {
+        $p = @(ConvertFrom-ClaudeProfileSpec @('main=C:\Users\me\.claude\') 'C:\Users\me\.claude')
+        $p[0].ConfigDir | Should -BeNullOrEmpty
+    }
+    It '形式の誤り・予約名・重複はエラーにする' {
+        { ConvertFrom-ClaudeProfileSpec @('nopath') $null } | Should -Throw
+        { ConvertFrom-ClaudeProfileSpec @('=C:\x') $null } | Should -Throw
+        { ConvertFrom-ClaudeProfileSpec @('codex=C:\x') $null } | Should -Throw
+        { ConvertFrom-ClaudeProfileSpec @('a b=C:\x') $null } | Should -Throw
+        { ConvertFrom-ClaudeProfileSpec @('a=C:\x,a=C:\y') $null } | Should -Throw
+    }
+    It '指定なしなら空' {
+        @(ConvertFrom-ClaudeProfileSpec $null $null).Count | Should -Be 0
+    }
+}
+
+Describe 'ConvertTo-TrayArgumentString / ConvertFrom-TrayArgumentString' {
+    It '指定が無ければ空文字' {
+        ConvertTo-TrayArgumentString 0 $null $null $false | Should -Be ''
+    }
+    It '指定したものだけを -File で正しく届く形で並べる' {
+        ConvertTo-TrayArgumentString 15 @('95', '80') @('work=D:\claude work', 'home=C:\x') $true |
+            Should -Be '-PollMinutes 15 -NotifyThresholds 80,95 -ClaudeProfile "work=D:\claude work,home=C:\x" -NoCodex'
+    }
+    It 'ショートカットの引数から導入時の指定を読み戻せる' {
+        $trayArgs = ConvertTo-TrayArgumentString 15 @('80,95') @('work=D:\claude work') $true
+        $o = ConvertFrom-TrayArgumentString ('--headless "C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -File "C:\t\ai-usage-tray.ps1" ' + $trayArgs)
+        $o.ScriptPath | Should -Be 'C:\t\ai-usage-tray.ps1'
+        $o.PollMinutes | Should -Be 15
+        $o.ClaudeProfile | Should -Be @('work=D:\claude work')
+        $o.NoCodex | Should -BeTrue
+        ConvertTo-ThresholdList $o.NotifyThresholds | Should -Be @(80, 95)
+    }
+    It '指定なしのショートカットは、どの項目も未指定として読む' {
+        $o = ConvertFrom-TrayArgumentString '--headless "C:\p\pwsh.exe" -NoProfile -File "C:\t\ai-usage-tray.ps1"'
+        $o.PollMinutes | Should -BeNullOrEmpty
+        $o.NotifyThresholds | Should -BeNullOrEmpty
+        $o.ClaudeProfile | Should -BeNullOrEmpty
+        $o.NoCodex | Should -BeFalse
+    }
+}
+
+Describe 'Merge-TrayOptions' {
+    BeforeAll {
+        $script:prev = @{ PollMinutes = 30; NotifyThresholds = @('70,90'); ClaudeProfile = @('work=D:\w'); NoCodex = $true }
+        $script:none = @{ PollMinutes = $null; NotifyThresholds = $null; ClaudeProfile = $null; NoCodex = $false }
+    }
+    It '今回なにも指定しなければ、前回の指定をすべて引き継ぐ(更新・入れ直しで設定が消えない)' {
+        $m = Merge-TrayOptions $script:prev $script:none
+        $m.PollMinutes | Should -Be 30
+        $m.NotifyThresholds | Should -Be @('70,90')
+        $m.ClaudeProfile | Should -Be @('work=D:\w')
+        $m.NoCodex | Should -BeTrue
+    }
+    It '今回指定した項目だけを置き換える' {
+        $m = Merge-TrayOptions $script:prev @{ PollMinutes = 15; NotifyThresholds = $null; ClaudeProfile = $null; NoCodex = $false }
+        $m.PollMinutes | Should -Be 15
+        $m.ClaudeProfile | Should -Be @('work=D:\w')
+        $m.NoCodex | Should -BeTrue
+    }
+    It '前回が無い(初回、または -Reset)なら今回の指定だけを使う' {
+        $m = Merge-TrayOptions $null @{ PollMinutes = 15; NotifyThresholds = $null; ClaudeProfile = $null; NoCodex = $false }
+        $m.PollMinutes | Should -Be 15
+        $m.ClaudeProfile | Should -BeNullOrEmpty
+        $m.NoCodex | Should -BeFalse
+    }
+}
+
+Describe 'Select-CliCandidate' {
+    It '.exe を最優先し、拡張子なしのシムは選ばない' {
+        Select-CliCandidate @('C:\n\codex', 'C:\n\codex.cmd', 'C:\b\codex.exe') | Should -Be 'C:\b\codex.exe'
+        Select-CliCandidate @('C:\n\codex', 'C:\n\codex.cmd') | Should -Be 'C:\n\codex.cmd'
+        Select-CliCandidate @('C:\n\codex', 'C:\n\codex.ps1') | Should -BeNullOrEmpty
+        Select-CliCandidate @() | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'Get-TrayProfiles' {
+    BeforeAll {
+        $script:fakeHome = Join-Path $TestDrive 'home'
+        New-Item -ItemType Directory -Path (Join-Path $script:fakeHome '.claude-profiles\company') -Force | Out-Null
+        Set-Content (Join-Path $script:fakeHome '.claude-profiles\company\.credentials.json') 'x'
+        New-Item -ItemType Directory -Path (Join-Path $script:fakeHome '.codex') -Force | Out-Null
+        Set-Content (Join-Path $script:fakeHome '.codex\auth.json') 'x'
+    }
+    It '指定なしなら自動検出した Claude のアカウントと Codex' {
+        (Get-TrayProfiles $null $false $script:fakeHome).Name | Should -Be @('company', 'codex')
+    }
+    It '-NoCodex なら Codex を含めない' {
+        (Get-TrayProfiles $null $true $script:fakeHome).Name | Should -Be @('company')
+    }
+    It '-ClaudeProfile を指定したら自動検出の代わりにそれを使う' {
+        $p = @(Get-TrayProfiles @('work=D:\w') $true $script:fakeHome)
+        $p.Name | Should -Be @('work')
+        $p[0].ConfigDir | Should -Be 'D:\w'
+    }
+}
+
 Describe 'Get-IconColor' {
     It '60%未満は Green / 60-85% は Yellow / 85%超は Red / null は Gray' {
         Get-IconColor 59.9 | Should -Be 'Green'
@@ -109,10 +234,18 @@ Describe 'ConvertFrom-ClaudeUsageOutput' {
         (ConvertFrom-ClaudeUsageOutput $json $script:now).Ok | Should -BeTrue
     }
     It '使用率が無い結果は、先頭行をエラー文にする' {
-        $json = @{ is_error = $false; result = "Not logged in · Please run /login`n" } | ConvertTo-Json -Compress
+        $json = @{ is_error = $false; result = "Something else happened`n" } | ConvertTo-Json -Compress
         $r = ConvertFrom-ClaudeUsageOutput $json $script:now
         $r.Ok | Should -BeFalse
-        $r.ErrorText | Should -Be '使用率を取得できません: Not logged in · Please run /login'
+        $r.ErrorCode | Should -Be 'unexpected-output'
+        $r.ErrorText | Should -Be '使用率を取得できません: Something else happened'
+    }
+    It '未ログインのときの費用表示(実出力)は、サブスクリプションで未ログインと判定する' {
+        $text = "Total cost:            `$0.0000`nTotal duration (API):  0s`nTotal duration (wall): 5s`nUsage:                 0 input, 0 output"
+        $r = ConvertFrom-ClaudeUsageOutput (@{ is_error = $false; result = $text } | ConvertTo-Json -Compress) $script:now
+        $r.Ok | Should -BeFalse
+        $r.ErrorCode | Should -Be 'no-subscription-login'
+        $r.ErrorText | Should -Match '/login'
     }
     It 'is_error なら使用率行があっても失敗扱い' {
         $json = @{ is_error = $true; result = 'Current session: 10% used' } | ConvertTo-Json -Compress
