@@ -6,6 +6,17 @@ Claude Code や Codex を開いていなくても、今どれくらい使って�
 > **非公式ツールです。** Anthropic・OpenAI とは関係のない個人のツールで、両社の承認・保証は受けていません。
 > Claude および Claude Code は Anthropic の商標、Codex および ChatGPT は OpenAI の商標です。
 
+## AI エージェントに導入を任せる
+
+Claude Code や Codex などの AI エージェントに、次の文をそのまま渡してください。
+
+```text
+https://github.com/HasegawaMasahide/ai-usage-tray を導入してください。
+リポジトリを取得したら、まず AGENTS.md を最後まで読み、その手順どおりに進めてください。
+```
+
+**AI エージェントへ:** 導入・更新・削除の手順、やってはいけないこと、成否の判定方法は [AGENTS.md](AGENTS.md) にまとめてあります。この README は人向けの概要です。作業の前に、取得したリポジトリの `AGENTS.md` を全文読んでください(Web の要約では手順が欠けることがあります)。
+
 ## 表示
 
 - トレイアイコン: 5時間枠と週間枠のうち逼迫している方の使用率を、緑(60%未満)/黄(60〜85%)/赤(85%超)で示します。
@@ -17,6 +28,9 @@ Claude Code や Codex を開いていなくても、今どれくらい使って�
 - 通知: 使用率が 80% / 95% を超えたときに 1 回だけ通知します。
 - 取得に失敗したときや PC の再起動直後は、前回取れた数字を `(HH:mm時点)` 付きで表示します。
   アイコンのバーはグレーになり、リセット時刻を過ぎた枠は「リセット済」と表示します。
+
+アイコンが見当たらないときは、タスクバー右端の `^`(隠れているインジケーター)の中を見てください。
+そこからタスクバーへドラッグすると、常に表示されるようになります。
 
 ## 仕組み
 
@@ -42,39 +56,61 @@ Claude Code や Codex を開いていなくても、今どれくらい使って�
 
 ## 導入
 
+消えない場所に取得してから、次の 3 つを順に実行します。`<DIR>` は取得した場所です。
+
 ```powershell
-# 試しに起動する(このターミナルを閉じるとトレイも終了します)
-pwsh -NoProfile -File ai-usage-tray.ps1
+git clone https://github.com/HasegawaMasahide/ai-usage-tray.git "<DIR>"
 
-# ログオン時の自動起動を登録する
-pwsh -NoProfile -File install-startup.ps1
+# 1. 前提の点検(Claude のアカウント 1 つにつき 10〜30 秒かかります)
+pwsh -NoProfile -File "<DIR>\doctor.ps1" -Check Prerequisites
 
-# 登録したショートカットで今すぐ常駐させる(ターミナルを閉じても終了しません)
-explorer.exe "$([Environment]::GetFolderPath('Startup'))\AiUsageTray.lnk"
+# 2. ログオン時の自動起動を登録し、その場で常駐を始める
+pwsh -NoProfile -File "<DIR>\install-startup.ps1" -Start
 
-# 自動起動を解除する
-pwsh -NoProfile -File install-startup.ps1 -Uninstall
+# 3. 導入後の点検(最初の取得が終わるまで、最長 3 分待ちます)
+pwsh -NoProfile -File "<DIR>\doctor.ps1" -Check Installation
 ```
 
-- スタートアップには `conhost.exe --headless pwsh ...` の形で登録します。既定のターミナルが Windows Terminal だと、
-  pwsh を直接起動したときにウィンドウが出て(`-WindowStyle Hidden` でも隠れません)、それを閉じるとトレイも終了するためです。
-- スタートアップフォルダの項目は、Windows が他の常駐アプリを 1 件ずつ起動し終えてから起動します。
-  常駐アプリが多いと、ログオンからトレイに出るまで 10 分近くかかることがあります。
+どのコマンドも、成功すれば最終行に `RESULT: OK`、失敗すれば `RESULT: NG` を出します。
+`doctor.ps1` が `NG` を出した項目の意味と対処は、[AGENTS.md の「点検項目と対処」](AGENTS.md#点検項目と対処)にあります。
 
-### パラメータ(いずれも任意)
+`ai-usage-tray.ps1` は常駐するプログラムなので、直接実行すると終了するまでターミナルが戻りません
+(そのターミナルを閉じるとトレイも終了します)。常駐させるときは `install-startup.ps1 -Start` を使ってください。
 
-| パラメータ | 既定値 | 内容 |
+### 指定できること
+
+指定は `install-startup.ps1` に渡します。ショートカットに書き込まれ、以後の起動で毎回使われます。
+今回渡さなかった項目は前回の指定を引き継ぐので、変えたい項目だけを付けて実行し直せば済みます。
+指定を取り消して既定に戻すときは `-Reset` を付けます。
+
+| 指定 | 既定 | 内容 |
 |---|---|---|
-| `-PollMinutes` | `10`(下限 5) | 取得の間隔(分) |
-| `-NotifyThresholds` | `80,95` | 通知する使用率(%) |
-| `-NoCodex` | なし | Codex の表示を無効にする |
-| `-Profiles` | 自動検出 | 表示するアカウントを明示する。例: `@(@{Name='company';ConfigDir='C:\Users\me\.claude-profiles\company'}, @{Name='codex';Provider='codex'})` |
+| `-PollMinutes 15` | 10 | 取得の間隔(分)。5 以上 |
+| `-NotifyThresholds 80,95` | 80,95 | 通知を出す使用率(%) |
+| `-NoCodex` | なし | Codex を表示しない |
+| `-ClaudeProfile "work=D:\claude\work,home=C:\Users\alice\.claude"` | 自動検出 | 表示する Claude のアカウントを `名前=設定ディレクトリ` で指定する |
+
+例: `pwsh -NoProfile -File "<DIR>\install-startup.ps1" -Start -PollMinutes 15 -NoCodex`
+
+### 更新と削除
+
+```powershell
+# 更新(前回の指定は自動で引き継がれます)
+git -C "<DIR>" pull
+pwsh -NoProfile -File "<DIR>\install-startup.ps1" -Start
+
+# 削除(常駐を止め、自動起動の登録を外します)
+pwsh -NoProfile -File "<DIR>\install-startup.ps1" -Uninstall
+```
+
+削除したあとは、`<DIR>` と `%LOCALAPPDATA%\ai-usage-tray` を消せば何も残りません。
 
 ## 複数アカウント
 
 `CLAUDE_CONFIG_DIR` でアカウントを使い分けていて、その設定ディレクトリを `%USERPROFILE%\.claude-profiles\<名前>\` に置いている場合、
 ログイン済みのディレクトリ(`.credentials.json` があるもの)ごとにアイコンを 1 つずつ表示します。
 `.claude-profiles` が無い場合は、既定の `%USERPROFILE%\.claude` のアカウントを 1 つ表示します。
+設定ディレクトリを別の場所に置いている場合は、`-ClaudeProfile` で指定してください。
 
 `%USERPROFILE%\.codex\auth.json` があれば、Codex のアイコンを追加します。
 
@@ -85,6 +121,10 @@ pwsh -NoProfile -File install-startup.ps1 -Uninstall
   `codex app-server` の `account/rateLimits/read` も、Codex の更新で変わることがあります。
 - **取得のたびに Claude Code が起動します。** 1 回あたり 10〜30 秒ほど CPU を使うため、既定の取得間隔は 10 分です。
   アカウントが複数あるときは、同時に起動しないよう初回の取得を 20 秒ずつずらします。
+- **スタートアップは遅れて起動することがあります。** Windows は常駐アプリを 1 件ずつ起動するので、
+  常駐アプリが多いと、ログオンからトレイに出るまで 10 分近くかかることがあります。
+- **ウィンドウを出さずに起動します。** スタートアップには `conhost.exe --headless pwsh ...` の形で登録します。
+  既定のターミナルが Windows Terminal だと、pwsh を直接起動したときにウィンドウが出て、それを閉じるとトレイも終了するためです。
 - **利用規約は利用者の責任で確認してください。** このツールは公式 CLI を本人のログインで実行するだけで、
   認証情報を読み書き・送信することはありません。ただし、Claude Code・Codex・各サブスクリプションをどう使うかは、
   利用者と Anthropic / OpenAI との規約に従います。特に、Team / Enterprise などの組織アカウントでは、組織の方針も確認してください。
