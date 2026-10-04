@@ -459,8 +459,46 @@ Describe '使用状況キャッシュ' {
         Test-Path "$path.tmp" | Should -BeFalse
     }
     It 'キャッシュパスはプロファイル名、名前なしなら default' {
-        Get-UsageCachePath 'C:\c' 'client' | Should -Be 'C:\c\client.json'
-        Get-UsageCachePath 'C:\c' $null | Should -Be 'C:\c\default.json'
+        Get-UsageCachePath 'C:\c' 'client' | Should -Be 'C:\c\claude-client.json'
+        Get-UsageCachePath 'C:\c' $null | Should -Be 'C:\c\claude-default.json'
+    }
+    It 'Codex は codex.json。codex という名前の Claude アカウントとはファイルが分かれる' {
+        Get-UsageCachePath 'C:\c' 'codex' 'codex' | Should -Be 'C:\c\codex.json'
+        Get-UsageCachePath 'C:\c' 'codex' 'claude' | Should -Be 'C:\c\claude-codex.json'
+    }
+}
+
+Describe 'Get-UniqueProfileLabels' {
+    BeforeAll {
+        function New-Defs([string[]]$claudeNames, [bool]$withCodex = $false) {
+            $defs = @($claudeNames | ForEach-Object { [pscustomobject]@{ Name = $_; Provider = 'claude' } })
+            if ($withCodex) { $defs += [pscustomobject]@{ Name = 'codex'; Provider = 'codex' } }
+            $defs
+        }
+    }
+    It '重複が無ければ先頭 2 文字のまま' {
+        @(Get-UniqueProfileLabels (New-Defs @('client', 'company') $true)) | Should -Be @('CL', 'CO', 'CX')
+    }
+    It '先頭 2 文字が同じものは、先頭 1 文字 + 連番に変える' {
+        @(Get-UniqueProfileLabels (New-Defs @('personal', 'work', 'work2', 'workshop'))) | Should -Be @('PE', 'W1', 'W2', 'W3')
+    }
+    It 'Codex と重なったときは Codex の CX を残し、Claude 側を変える' {
+        @(Get-UniqueProfileLabels (New-Defs @('cx-team') $true)) | Should -Be @('C1', 'CX')
+    }
+    It '連番が既存のラベルや他の組の連番とぶつからない' {
+        # c1 は元から C1。client / claude-main は CL が重複するので連番になるが、C1 は使えない
+        @(Get-UniqueProfileLabels (New-Defs @('c1', 'claude-main', 'client'))) | Should -Be @('C1', 'C2', 'C3')
+    }
+    It '名前なし(アカウント 1 つ)はラベルなしのまま' {
+        $labels = @(Get-UniqueProfileLabels @([pscustomobject]@{ Name = $null; Provider = 'claude' }, [pscustomobject]@{ Name = 'codex'; Provider = 'codex' }))
+        $labels.Count | Should -Be 2
+        $labels[0] | Should -BeNullOrEmpty
+        $labels[1] | Should -Be 'CX'
+    }
+    It 'Get-TrayProfiles が重複を避けたラベルを付け、New-ProfileContext がそれを使う' {
+        $p = @(Get-TrayProfiles @('work=D:\a,work2=D:\b') $true 'C:\Users\me')
+        $p.Label | Should -Be @('W1', 'W2')
+        (New-ProfileContext $p[1]).Label | Should -Be 'W2'
     }
 }
 

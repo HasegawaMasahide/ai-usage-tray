@@ -111,9 +111,16 @@ try {
     # pwsh を直接起動すると、既定のターミナルが Windows Terminal の環境ではウィンドウが出て
     # (-WindowStyle Hidden でも隠れない)、それを閉じるとトレイごと終了する。
     # conhost --headless 経由で、ウィンドウを持たないコンソールに載せる
+    $arguments = ('--headless "{0}" -NoProfile -File "{1}" {2}' -f $pwshPath, $scriptPath, $trayArgs).TrimEnd()
+    # ショートカットの引数は 1023 文字までで、超えた分は黙って切り捨てられる。
+    # 切れた指定のまま登録すると常駐が何も表示せずに終了するので、ここで止める
+    if ($arguments.Length -gt 1023) {
+        throw ("指定が長すぎます(引数が {0} 文字。上限は 1023 文字)。-ClaudeProfile の数を減らすか、設定ディレクトリを " -f $arguments.Length) +
+            "$env:USERPROFILE\.claude-profiles\<名前> に置いて自動検出を使ってください。"
+    }
     $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($lnkPath)
     $shortcut.TargetPath = Join-Path $env:SystemRoot 'System32\conhost.exe'
-    $shortcut.Arguments = ('--headless "{0}" -NoProfile -File "{1}" {2}' -f $pwshPath, $scriptPath, $trayArgs).TrimEnd()
+    $shortcut.Arguments = $arguments
     $shortcut.WorkingDirectory = $repoRoot
     $shortcut.WindowStyle = 7  # 最小化起動
     $shortcut.Description = 'Claude Code / Codex usage tray monitor'

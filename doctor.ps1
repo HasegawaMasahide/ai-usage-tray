@@ -13,7 +13,8 @@ param(
     [string]$Check = 'All',
     [string[]]$ClaudeProfile,
     [switch]$NoCodex,
-    [int]$WaitSeconds = 180,
+    # 導入後の点検で、最初の取得を待つ秒数。0 ならアカウントの数から決める(4 分以上)
+    [int]$WaitSeconds = 0,
     [switch]$Json
 )
 
@@ -44,6 +45,10 @@ function Format-UsageSummary($model) {
 
 function Get-ProfileLabelForCheck($profileDef) {
     if ([string]::IsNullOrEmpty($profileDef.Name)) { 'default' } else { $profileDef.Name }
+}
+
+function Get-CacheCheckId($profileDef) {
+    if ($profileDef.Provider -eq 'codex') { 'codex-cache' } else { 'claude-cache:' + (Get-ProfileLabelForCheck $profileDef) }
 }
 
 function Invoke-ClaudeUsageOnce([string]$exe, [string]$configDir, [int]$timeoutSec = 120) {
@@ -154,7 +159,7 @@ function Test-Installation($profiles, $installed) {
     $proc = Get-TrayProcess | Select-Object -First 1
     if (-not (Test-TrayRunning)) {
         Add-Result 'process' 'NG' 'not running'
-        foreach ($p in $profiles) { Add-Result ('cache:' + (Get-ProfileLabelForCheck $p)) 'SKIP' 'tray is not running' }
+        foreach ($p in $profiles) { Add-Result (Get-CacheCheckId $p) 'SKIP' 'tray is not running' }
         return
     }
     $startedAt = if ($proc) { $proc.CreationDate } else { $null }
@@ -166,25 +171,30 @@ function Test-Installation($profiles, $installed) {
     $maxAge = [timespan]::FromMinutes(2 * $pollMinutes + 5)
     $isFresh = {
         param($p)
-        $file = Get-Item -LiteralPath (Get-UsageCachePath $cacheRoot $p.Name) -ErrorAction SilentlyContinue
+        $file = Get-Item -LiteralPath (Get-UsageCachePath $cacheRoot $p.Name $p.Provider) -ErrorAction SilentlyContinue
         $file -and ($null -eq $startedAt -or $file.LastWriteTime -ge $startedAt) -and ((Get-Date) - $file.LastWriteTime) -le $maxAge
     }
     if ($startedAt) {
-        $deadline = $startedAt.AddSeconds($opt.WaitSeconds)
+        # 初回の取得はアカウントごとに 20 秒ずつずらして始まるので、数が多いほど長く待つ。
+        # claude の起動は遅いと 1 回 100 秒近くかかる(実測)ので、余裕を持たせる
+        $waitSeconds = if ($opt.WaitSeconds -gt 0) { $opt.WaitSeconds } else { [Math]::Max(240, 120 + 30 * @($profiles).Count) }
+        $deadline = $startedAt.AddSeconds($waitSeconds)
         while ((Get-Date) -lt $deadline -and @($profiles | Where-Object { -not (& $isFresh $_) }).Count -gt 0) {
             Start-Sleep -Seconds 3
         }
     }
     foreach ($p in $profiles) {
-        $id = 'cache:' + (Get-ProfileLabelForCheck $p)
-        $file = Get-Item -LiteralPath (Get-UsageCachePath $cacheRoot $p.Name) -ErrorAction SilentlyContinue
+        $id = Get-CacheCheckId $p
+        # icon= は、そのアカウントのアイコンに出る文字(number は、文字ではなく使用率の数字が出るという意味)
+        $icon = 'icon=' + $(if ($p.Label) { $p.Label } else { 'number' })
+        $file = Get-Item -LiteralPath (Get-UsageCachePath $cacheRoot $p.Name $p.Provider) -ErrorAction SilentlyContinue
         if (& $isFresh $p) {
             $cached = Read-UsageCache $file.FullName
-            Add-Result $id 'OK' ('{0}, updated {1:HH:mm:ss}' -f (Format-UsageSummary $cached.Model), $file.LastWriteTime)
+            Add-Result $id 'OK' ('{0}, {1}, updated {2:HH:mm:ss}' -f $icon, (Format-UsageSummary $cached.Model), $file.LastWriteTime)
         } elseif ($file) {
-            Add-Result $id 'NG' ('not updated since {0:yyyy-MM-dd HH:mm:ss}' -f $file.LastWriteTime)
+            Add-Result $id 'NG' ('{0}, not updated since {1:yyyy-MM-dd HH:mm:ss}' -f $icon, $file.LastWriteTime)
         } else {
-            Add-Result $id 'NG' 'no usage fetched yet'
+            Add-Result $id 'NG' "$icon, no usage fetched yet"
         }
     }
 

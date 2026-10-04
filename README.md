@@ -45,7 +45,8 @@ https://github.com/HasegawaMasahide/ai-usage-tray を導入してください。
 - このツールは **認証情報のファイルを開かず、トークンを読んだり保存・送信したりしません。**
   アカウントの判定はファイルの有無だけで行います。認証とトークンの更新は Claude Code / Codex 本体が行います。
 - このツール自身は外部と HTTP 通信をしません。通信するのは、実行した Claude Code / Codex 本体だけです。
-- 取得した使用率とリセット時刻は `%LOCALAPPDATA%\ai-usage-tray\<アカウント名>.json` に保存します(前回値の表示用)。
+- 取得した使用率とリセット時刻は `%LOCALAPPDATA%\ai-usage-tray\` に保存します(前回値の表示用。
+  Claude は `claude-<アカウント名>.json`、Codex は `codex.json`)。
 
 ## 必要なもの
 
@@ -67,7 +68,7 @@ pwsh -NoProfile -File "<DIR>\doctor.ps1" -Check Prerequisites
 # 2. ログオン時の自動起動を登録し、その場で常駐を始める
 pwsh -NoProfile -File "<DIR>\install-startup.ps1" -Start
 
-# 3. 導入後の点検(最初の取得が終わるまで、最長 3 分待ちます)
+# 3. 導入後の点検(最初の取得が終わるまで、最長 4 分待ちます)
 pwsh -NoProfile -File "<DIR>\doctor.ps1" -Check Installation
 ```
 
@@ -112,7 +113,18 @@ pwsh -NoProfile -File "<DIR>\install-startup.ps1" -Uninstall
 `.claude-profiles` が無い場合は、既定の `%USERPROFILE%\.claude` のアカウントを 1 つ表示します。
 設定ディレクトリを別の場所に置いている場合は、`-ClaudeProfile` で指定してください。
 
-`%USERPROFILE%\.codex\auth.json` があれば、Codex のアイコンを追加します。
+`%USERPROFILE%\.codex\auth.json` があれば、Codex のアイコンを追加します(Codex は 1 アカウントだけです)。
+
+### 名前とアイコンの文字
+
+- アカウントの名前は、フォルダ名(自動検出)または `-ClaudeProfile` の `=` の左側です。ツールチップの先頭に `[名前]` と出ます。
+- アイコンの文字は、名前の先頭 2 文字を大文字にしたものです(`company` → `CO`)。Codex は常に `CX` です。
+- 先頭 2 文字が同じアカウントが複数あるときは、重なったものだけが「先頭 1 文字 + 連番」になります
+  (`work`、`work2`、`workshop` → `W1`、`W2`、`W3`)。どのアイコンがどのアカウントかは、ツールチップか
+  `doctor.ps1` の `icon=` で確かめられます。
+- 名前は英数字を勧めます。日本語などの名前でも動きますが、アイコンの文字は小さすぎて読めません。
+- アカウントの数に決まった上限はありません。ただし、Claude のアカウント 1 つにつき、取得のたびに `claude` が 1 回起動します。
+  `-ClaudeProfile` で指定できるのは、ショートカットの引数が 1023 文字に収まる範囲(パスの長さによります。目安は 12〜18 個)までです。
 
 ## 注意事項
 

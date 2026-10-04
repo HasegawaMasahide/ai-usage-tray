@@ -48,7 +48,7 @@ ZIP でのダウンロードは使いません(ファイルに「インターネ
 pwsh -NoProfile -File "<DIR>\doctor.ps1" -Check Prerequisites
 ```
 
-- Claude のアカウント 1 つにつき 10〜30 秒かかります。コマンドのタイムアウトは 5 分以上にします。
+- Claude のアカウント 1 つにつき 10〜30 秒かかります。コマンドのタイムアウトは 10 分にします。
 - `RESULT: OK` なら次へ進みます。`RESULT: NG (...)` なら、下の「点検項目と対処」の表に従います。
 - `[SKIP] codex-cli` は問題ではありません(Codex を使っていないだけです)。
 
@@ -66,7 +66,7 @@ pwsh -NoProfile -File "<DIR>\install-startup.ps1" -Start
 pwsh -NoProfile -File "<DIR>\doctor.ps1" -Check Installation
 ```
 
-- 最初の取得が終わるまで、最長 3 分待ちます。コマンドのタイムアウトは 5 分以上にします。自分で `sleep` を挟む必要はありません。
+- 最初の取得が終わるまで、最長 4 分待ちます(アカウントが 5 つ以上あるときは、1 つにつき 30 秒ずつ延びます)。コマンドのタイムアウトは 10 分にします。自分で `sleep` を挟む必要はありません。
 - `RESULT: OK` なら導入は完了です。
 
 ### 6. ユーザーに報告する
@@ -76,7 +76,9 @@ pwsh -NoProfile -File "<DIR>\doctor.ps1" -Check Installation
 - タスクバー右端の通知領域に、アカウントごとのアイコンが出ていること。アカウントが 1 つなら使用率の数字、複数なら `CO` `CL` `CX` のような英字 2 文字と 2 本のバーです。
 - 見当たらないときは、通知領域の `^`(隠れているインジケーター)の中にあること。そこからタスクバーへドラッグすると常に表示されます。`doctor.ps1` の `tray-visibility` が `WARN` なら、この説明を必ず伝えます。
 - アイコンにマウスを載せると使用率とリセット時刻が出ること。右クリックで「今すぐ更新」と「終了」ができること。
-- `doctor.ps1` の `cache:` の行に出た使用率(例: `session=13% week=41%`)。アカウントが複数あるときは、すべての `cache:` の行を伝えます。`session` は 5時間枠、`week` は週間枠です。
+- `doctor.ps1` の `claude-cache:<名前>` と `codex-cache` の行に出た内容。アカウントが複数あるときは、すべての行を伝えます。
+  - `icon=` は、そのアカウントのアイコンに出る文字です(例: `icon=CO`)。どのアイコンがどのアカウントかを、この対応で伝えます。`icon=number` は、文字ではなく使用率の数字が出るという意味です。
+  - `session` は 5時間枠、`week` は週間枠の使用率です(例: `session=13% week=41%`)。
 - 置いた場所(`<DIR>`)。このフォルダを動かしたり消したりすると自動起動が壊れること。
 
 ## 指定できること
@@ -101,6 +103,15 @@ pwsh -NoProfile -File "<DIR>\doctor.ps1" -Check Installation
 3. `%USERPROFILE%\.codex\auth.json` があれば、Codex も表示します(`-NoCodex` を付けたときを除く)。
 
 ユーザーが `CLAUDE_CONFIG_DIR` を上記以外の場所で使い分けているときだけ、`-ClaudeProfile` が必要です。
+
+### アカウントの名前とアイコンの文字
+
+- **名前**は、自動検出ならフォルダ名、`-ClaudeProfile` なら `=` の左側に書いたものです。ツールチップの先頭に `[名前]` と出ます。アカウントが既定の 1 つだけのときは名前がありません。Codex の名前は常に `codex` です。
+- **アイコンの文字**は、名前の先頭 2 文字を大文字にしたものです(`company` → `CO`)。Codex は常に `CX` です。名前が無いアカウントは、文字の代わりに使用率の数字が出ます。
+- 先頭 2 文字が同じアカウントが複数あるときは、重なったものだけが「先頭 1 文字 + 連番」に変わります(`work`、`work2`、`workshop` → `W1`、`W2`、`W3`)。Codex の `CX` と重なったときは、Claude 側が変わります。
+- アイコンの文字を自分で選びたいときは、`-ClaudeProfile` の名前を、先頭 2 文字が重ならないように付けます。名前に日本語などを使うと、アイコンの文字は小さすぎて読めません。英数字を勧めます。
+- アカウントの数に決まった上限はありません。ただし、Claude のアカウント 1 つにつき、取得のたびに `claude` が 1 回起動します。`-ClaudeProfile` は、ショートカットの引数が 1023 文字に収まる範囲(パスの長さによります。目安は 12〜18 個)までです。超えると `install-startup.ps1` がエラーで止まります。自動検出にはこの制限がありません。
+- Codex のアカウントは 1 つだけです(`%USERPROFILE%\.codex`)。
 
 例(15 分間隔、Codex なし):
 
@@ -137,7 +148,7 @@ pwsh -NoProfile -File "<DIR>\install-startup.ps1" -Start -PollMinutes 15 -NoCode
 | `options` | `-ClaudeProfile` の書き方が誤っている | 「指定できること」の表の形に直す |
 | `startup` | 自動起動が未登録、または本体の場所が変わった(フォルダの移動・削除) | 手順 4 を実行する(今の `<DIR>` で登録し直される。前回の指定は引き継がれる)。`WARN`(`another copy`)は、別の場所にある本体が登録されているという意味。どちらを使うかをユーザーに確かめる |
 | `process` | 常駐していない | 手順 4 を実行する。それでも `NG` なら `doctor.ps1`(指定なし)を実行し、`execution-policy` などの NG を先に直す |
-| `cache:<名前>` | 常駐が始まってから、そのアカウントの取得が 1 回も成功していない | `doctor.ps1 -Check Prerequisites` を実行し、同じ名前の `claude-usage:` / `codex-usage` の NG を直す |
+| `claude-cache:<名前>` / `codex-cache` | 常駐が始まってから、そのアカウントの取得が 1 回も成功していない | `doctor.ps1 -Check Prerequisites` を実行し、同じ名前の `claude-usage:<名前>`(Codex なら `codex-usage`)の NG を直す |
 | `tray-visibility` | (`WARN` のみ)アイコンが `^` の中に隠れているかもしれない | 手順 6 のとおりユーザーに伝える。あなたが設定を書き換える必要はない |
 
 ## 誤解しやすい挙動

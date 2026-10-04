@@ -466,7 +466,12 @@ function Get-TrayProfiles([string[]]$ClaudeProfile, [bool]$NoCodex, [string]$Use
         Get-DefaultClaudeProfiles -ProfilesRoot (Join-Path $UserProfileDir '.claude-profiles')
     }
     $codex = if ($NoCodex) { @() } else { Get-CodexProfile -CodexHome (Join-Path $UserProfileDir '.codex') }
-    @($claude) + @($codex)
+    $all = @($claude) + @($codex)
+    $labels = @(Get-UniqueProfileLabels $all)
+    for ($i = 0; $i -lt $all.Count; $i++) {
+        $all[$i] | Add-Member -NotePropertyName Label -NotePropertyValue $labels[$i] -Force
+    }
+    $all
 }
 
 function Send-CodexRpc($stdin, [string]$json) {
@@ -566,11 +571,14 @@ function Invoke-CodexUsageFetch {
 
 # --- 前回値キャッシュ -------------------------------------------------------
 # 取得に失敗したときや再起動直後でも最後に取れた数字を出せるよう、成功時のモデルを
-# %LOCALAPPDATA%\ai-usage-tray\<profile>.json に保存する。中身は使用率とリセット時刻だけ。
+# %LOCALAPPDATA%\ai-usage-tray\ に保存する。中身は使用率とリセット時刻だけ。
+# ファイル名は Claude が claude-<名前>.json(名前なしは claude-default.json)、Codex が codex.json。
+# 種類を付けるのは、"codex" という名前の Claude アカウントが Codex のファイルを上書きしないようにするため
 
-function Get-UsageCachePath([string]$cacheRoot, [string]$name) {
+function Get-UsageCachePath([string]$cacheRoot, [string]$name, [string]$provider = 'claude') {
+    if ($provider -eq 'codex') { return Join-Path $cacheRoot 'codex.json' }
     $fileName = if ([string]::IsNullOrEmpty($name)) { 'default' } else { $name }
-    Join-Path $cacheRoot ('{0}.json' -f $fileName)
+    Join-Path $cacheRoot ('claude-{0}.json' -f $fileName)
 }
 
 function ConvertTo-CacheWindow($w) {
@@ -715,6 +723,30 @@ function Get-ProfileLabel([string]$name, [string]$provider) {
     $name.ToUpper()
 }
 
+function Get-UniqueProfileLabels($profiles) {
+    # 先頭 2 文字が同じアカウント(work / work2 など)は、アイコンで見分けがつかない。
+    # 重なったものだけを「先頭 1 文字 + 連番」(W1, W2 ...)に変える。Codex の CX は固定で、変えるのは Claude 側
+    $profiles = @($profiles)
+    $base = @($profiles | ForEach-Object { Get-ProfileLabel $_.Name $_.Provider })
+    $counts = @{}
+    foreach ($b in $base) { if ($b) { $counts[$b] = 1 + [int]$counts[$b] } }
+    $keeps = { param($i) -not $base[$i] -or $counts[$base[$i]] -eq 1 -or $profiles[$i].Provider -eq 'codex' }
+
+    $used = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    for ($i = 0; $i -lt $base.Count; $i++) {
+        if ($base[$i] -and (& $keeps $i)) { [void]$used.Add($base[$i]) }
+    }
+    $labels = @($base)
+    for ($i = 0; $i -lt $base.Count; $i++) {
+        if (& $keeps $i) { continue }
+        $letter = $base[$i].Substring(0, 1)
+        foreach ($suffix in '123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ'.ToCharArray()) {
+            if ($used.Add("$letter$suffix")) { $labels[$i] = "$letter$suffix"; break }
+        }
+    }
+    $labels
+}
+
 # --- 状態の更新と UI --------------------------------------------------------
 
 function New-ProfileContext($profileDef) {
@@ -724,10 +756,12 @@ function New-ProfileContext($profileDef) {
         'claude'
     }
     $configDir = if ($profileDef.PSObject.Properties.Name -contains 'ConfigDir') { $profileDef.ConfigDir } else { $null }
+    # Get-TrayProfiles が重複を避けたラベルを付けていれば、それを使う
+    $label = if ($profileDef.PSObject.Properties.Name -contains 'Label') { $profileDef.Label } else { Get-ProfileLabel $profileDef.Name $provider }
     [pscustomobject]@{
         Name        = $profileDef.Name
         Provider    = $provider
-        Label       = Get-ProfileLabel $profileDef.Name $provider
+        Label       = $label
         ConfigDir   = $configDir
         CachePath   = $null
         State       = @{
@@ -924,7 +958,7 @@ function Start-UsageTray {
         $index = 0
         $script:Contexts = foreach ($def in $profileDefs) {
             $ctx = New-ProfileContext $def
-            $ctx.CachePath = Get-UsageCachePath $script:Config.CacheRoot $ctx.Name
+            $ctx.CachePath = Get-UsageCachePath $script:Config.CacheRoot $ctx.Name $ctx.Provider
             $cached = Read-UsageCache $ctx.CachePath
             if ($null -ne $cached) {
                 $ctx.State.Model = $cached.Model
