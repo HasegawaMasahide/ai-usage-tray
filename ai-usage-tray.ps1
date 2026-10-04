@@ -1,0 +1,806 @@
+# ai-usage-tray.ps1
+# Claude Code / Codex CLI の使用率(5時間枠・週間枠)を Windows のタスクトレイに常駐表示する。
+#
+# データ源(Claude): 公式の Claude Code CLI を `claude -p /usage` で実行し、その出力を読む。
+#   /usage はローカルコマンドなのでモデルは呼ばれず、使用量は増えない。
+#   このツールは認証情報のファイルを開かず、トークンにも触れない。認証とトークン更新は
+#   Claude Code 本体が行う。
+# データ源(Codex): 公式の Codex CLI を `codex app-server --stdio` で起動し、
+#   JSON-RPC の account/rateLimits/read を 1 回呼んで終了する。
+#
+# 複数プロファイル(%USERPROFILE%\.claude-profiles\<name>\ を CLAUDE_CONFIG_DIR として
+# 使い分けている場合)は、プロファイルごとにアイコンを 1 つずつ表示する。
+# 設計: docs/design.md
+param(
+    [int]$PollMinutes = 10,
+    [double[]]$NotifyThresholds = @(80, 95),
+    [object[]]$Profiles,
+    [switch]$NoCodex,
+    [switch]$LoadFunctionsOnly
+)
+
+# claude の起動 1 回に CPU を 10 秒以上使うので、間隔は 5 分より短くしない
+$PollMinutes = [Math]::Max(5, $PollMinutes)
+
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Windows.Forms
+if (-not ('AiUsageTray.NativeMethods' -as [type])) {
+    Add-Type -Namespace AiUsageTray -Name NativeMethods -MemberDefinition @'
+[DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr handle);
+'@
+}
+
+# --- 表示の判定 --------------------------------------------------------------
+
+function Get-IconColor($percent) {
+    if ($null -eq $percent) { return 'Gray' }
+    if ($percent -gt 85) { return 'Red' }
+    if ($percent -ge 60) { return 'Yellow' }
+    return 'Green'
+}
+
+function Get-LevelDrawColor([string]$colorKey) {
+    switch ($colorKey) {
+        'Green'  { [System.Drawing.Color]::ForestGreen }
+        'Yellow' { [System.Drawing.Color]::Gold }
+        'Red'    { [System.Drawing.Color]::Crimson }
+        default  { [System.Drawing.Color]::Gray }
+    }
+}
+
+function Get-DisplayPercent($model) {
+    if ($null -eq $model) { return $null }
+    $values = @($model.FiveHour, $model.SevenDay) |
+        Where-Object { $null -ne $_ -and $null -ne $_.Utilization } |
+        ForEach-Object { $_.Utilization }
+    if (@($values).Count -eq 0) { return $null }
+    (@($values) | Measure-Object -Maximum).Maximum
+}
+
+function Get-EffectiveUtilization($window, [DateTimeOffset]$now) {
+    if ($null -eq $window) { return $null }
+    if ($null -ne $window.ResetsAt -and $window.ResetsAt -le $now) { return $null }
+    $window.Utilization
+}
+
+function Format-ResetTime([DateTimeOffset]$resetsAt, [DateTimeOffset]$now) {
+    $local = $resetsAt.ToLocalTime()
+    if ($local.Date -eq $now.ToLocalTime().Date) { return $local.ToString('HH:mm') }
+    return $local.ToString('M/d HH:mm')
+}
+
+function Get-TooltipText($model, [DateTimeOffset]$now, $staleSince) {
+    $parts = foreach ($def in @(
+            @{ Label = '5h'; Window = $model.FiveHour },
+            @{ Label = '週'; Window = $model.SevenDay })) {
+        $w = $def.Window
+        if ($null -eq $w -or $null -eq $w.Utilization) {
+            '{0} ?' -f $def.Label
+        } elseif ($null -eq $w.ResetsAt) {
+            '{0} {1}%' -f $def.Label, [Math]::Round($w.Utilization)
+        } elseif ($null -ne $staleSince -and $w.ResetsAt -le $now) {
+            # 前回値のリセット時刻を過ぎている: 古い%を出すと誤解を招くので出さない
+            '{0} リセット済' -f $def.Label
+        } else {
+            '{0} {1}% → {2}' -f $def.Label, [Math]::Round($w.Utilization), (Format-ResetTime $w.ResetsAt $now)
+        }
+    }
+    $text = $parts -join ' | '
+    if ($null -ne $staleSince) {
+        $text += ' ({0}時点)' -f ([DateTimeOffset]$staleSince).ToLocalTime().ToString('HH:mm')
+    }
+    if ($text.Length -gt 127) { $text = $text.Substring(0, 127) }
+    $text
+}
+
+function Get-TooltipBody($state, [DateTimeOffset]$now) {
+    $staleSince = if ($state.IsStale -and $null -ne $state.LastSuccess) { $state.LastSuccess } else { $null }
+    if ($null -eq $state.Model) {
+        if ($null -ne $state.ErrorText) { return $state.ErrorText }
+        return Get-TooltipText $null $now $staleSince
+    }
+    # 取得に失敗しても前回値(再起動をまたいだキャッシュを含む)は消さずに見せる
+    $text = Get-TooltipText $state.Model $now $staleSince
+    if ($null -ne $state.ErrorText) { $text += ' ※' + $state.ErrorText }
+    $text
+}
+
+function Get-TooltipPrefix([string]$name) {
+    if ([string]::IsNullOrEmpty($name)) { return '' }
+    '[{0}] ' -f $name
+}
+
+function Format-DetailLine([string]$label, $window, [DateTimeOffset]$now) {
+    if ($null -eq $window -or $null -eq $window.Utilization) { return "{0}: —" -f $label }
+    $reset = if ($null -eq $window.ResetsAt) { '' }
+             elseif ($window.ResetsAt -le $now) { '（リセット済）' }
+             else { '（リセット {0}）' -f (Format-ResetTime $window.ResetsAt $now) }
+    '{0}: {1}%{2}' -f $label, [Math]::Round($window.Utilization), $reset
+}
+
+function Get-DetailLines($model, [DateTimeOffset]$now) {
+    $lines = @(
+        Format-DetailLine '5時間枠' $model.FiveHour $now
+        Format-DetailLine '週間枠' $model.SevenDay $now
+    )
+    foreach ($o in @($model.Others)) {
+        if ($null -ne $o) { $lines += Format-DetailLine $o.Label $o $now }
+    }
+    $lines
+}
+
+function Get-ThresholdNotifications($model, [hashtable]$notified, [double[]]$thresholds, [string]$providerLabel = 'Claude') {
+    $messages = @()
+    $state = @{}
+    foreach ($def in @(
+            @{ Key = 'five_hour'; Label = '5時間枠'; Window = $model.FiveHour },
+            @{ Key = 'seven_day'; Label = '週間枠'; Window = $model.SevenDay })) {
+        $w = $def.Window
+        if ($null -eq $w -or $null -eq $w.Utilization) { continue }
+        foreach ($th in $thresholds) {
+            if ($w.Utilization -lt $th) { continue }  # 閾値未満: キーを立てない = 再武装
+            $key = '{0}:{1}' -f $def.Key, $th
+            if (-not $notified[$key]) {
+                $messages += '{0} {1}が {2}% を超えました（現在 {3}%）' -f $providerLabel, $def.Label, $th, [Math]::Round($w.Utilization)
+            }
+            $state[$key] = $true
+        }
+    }
+    @{ Messages = $messages; State = $state }
+}
+
+# --- Claude: `claude -p /usage` の出力を読む ---------------------------------
+# 出力例(人が読むためのテキストなので、書式が変わると読めなくなる):
+#   Current session: 13% used · resets Sep 25, 10:30pm (Asia/Tokyo)
+#   Current week (all models): 41% used · resets Sep 28, 4pm (Asia/Tokyo)
+#   Current week (Fable): 15% used · resets Sep 28, 4pm (Asia/Tokyo)
+#   Current session: 0% used          ← 枠が始まっていないとリセット時刻は出ない
+
+function New-ZonedTime($tz, [int]$year, [int]$month, [int]$day, [int]$hour, [int]$minute) {
+    $dt = [datetime]::new($year, $month, $day, $hour, $minute, 0, [DateTimeKind]::Unspecified)
+    [DateTimeOffset]::new($dt, $tz.GetUtcOffset($dt))
+}
+
+function ConvertFrom-UsageResetText([string]$text, [DateTimeOffset]$now) {
+    # 例: "Sep 28, 4pm (Asia/Tokyo)" / "Sep 25, 10:30pm (Asia/Tokyo)" / "10:30pm (Asia/Tokyo)"
+    $pattern = '^(?:(?<mon>[A-Za-z]{3})[A-Za-z]*\.?\s+(?<day>\d{1,2}),?\s+)?(?<h>\d{1,2})(?::(?<min>\d{2}))?\s*(?<ampm>am|pm)(?:\s*\((?<tz>[^)]+)\))?$'
+    $m = [regex]::Match($text.Trim(), $pattern, 'IgnoreCase')
+    if (-not $m.Success) { return $null }
+    try {
+        $tz = [TimeZoneInfo]::Local
+        if ($m.Groups['tz'].Success) {
+            try { $tz = [TimeZoneInfo]::FindSystemTimeZoneById($m.Groups['tz'].Value) } catch { $tz = [TimeZoneInfo]::Local }
+        }
+        $hour = [int]$m.Groups['h'].Value % 12
+        if ($m.Groups['ampm'].Value -ieq 'pm') { $hour += 12 }
+        $minute = if ($m.Groups['min'].Success) { [int]$m.Groups['min'].Value } else { 0 }
+        $nowInTz = [TimeZoneInfo]::ConvertTime($now, $tz)
+        if ($m.Groups['mon'].Success) {
+            $months = @('jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec')
+            $month = [array]::IndexOf($months, $m.Groups['mon'].Value.Substring(0, 3).ToLowerInvariant()) + 1
+            if ($month -le 0) { return $null }
+            $day = [int]$m.Groups['day'].Value
+            $candidate = New-ZonedTime $tz $nowInTz.Year $month $day $hour $minute
+            # 年が書かれていないので、大きく過去になるなら翌年とみなす(12月→1月の年またぎ)
+            if ($candidate -lt $now.AddDays(-2)) {
+                $candidate = New-ZonedTime $tz ($nowInTz.Year + 1) $month $day $hour $minute
+            }
+        } else {
+            $candidate = New-ZonedTime $tz $nowInTz.Year $nowInTz.Month $nowInTz.Day $hour $minute
+            if ($candidate -lt $now) { $candidate = $candidate.AddDays(1) }
+        }
+        $candidate
+    } catch { $null }
+}
+
+function ConvertFrom-ClaudeUsageText([string]$text, [DateTimeOffset]$now) {
+    $pattern = '^Current (?<kind>session|week)(?:\s*\((?<scope>[^)]+)\))?\s*:\s*(?<pct>\d+(?:\.\d+)?)%\s*used(?:\s*[·•|-]\s*resets\s+(?<reset>.+))?$'
+    $fiveHour = $null
+    $sevenDay = $null
+    $others = @()
+    foreach ($line in ($text -split "`r?`n")) {
+        $m = [regex]::Match($line.Trim(), $pattern, 'IgnoreCase')
+        if (-not $m.Success) { continue }
+        $pct = [double]::Parse($m.Groups['pct'].Value, [cultureinfo]::InvariantCulture)
+        $resets = if ($m.Groups['reset'].Success) { ConvertFrom-UsageResetText $m.Groups['reset'].Value $now } else { $null }
+        if ($m.Groups['kind'].Value -ieq 'session') {
+            if ($null -eq $fiveHour) { $fiveHour = [pscustomobject]@{ Utilization = $pct; ResetsAt = $resets } }
+        } elseif (-not $m.Groups['scope'].Success -or $m.Groups['scope'].Value -ieq 'all models') {
+            if ($null -eq $sevenDay) { $sevenDay = [pscustomobject]@{ Utilization = $pct; ResetsAt = $resets } }
+        } else {
+            $others += [pscustomobject]@{ Label = ('週間 ({0})' -f $m.Groups['scope'].Value); Utilization = $pct; ResetsAt = $resets }
+        }
+    }
+    if ($null -eq $fiveHour -and $null -eq $sevenDay -and $others.Count -eq 0) { return $null }
+    [pscustomobject]@{ FiveHour = $fiveHour; SevenDay = $sevenDay; Others = @($others) }
+}
+
+function ConvertFrom-ClaudeUsageOutput([string]$stdout, [DateTimeOffset]$now) {
+    # --output-format json は 1 行の JSON。念のため最後の { で始まる行を使う
+    $jsonLine = @(($stdout -split "`r?`n") | Where-Object { $_.TrimStart().StartsWith('{') }) | Select-Object -Last 1
+    $obj = $null
+    if ($jsonLine) { try { $obj = $jsonLine | ConvertFrom-Json -ErrorAction Stop } catch { $obj = $null } }
+    if ($null -eq $obj -or $null -eq $obj.result) {
+        return @{ Ok = $false; ErrorText = 'claude /usage の出力を解釈できません' }
+    }
+    $model = if (-not $obj.is_error) { ConvertFrom-ClaudeUsageText ([string]$obj.result) $now } else { $null }
+    if ($null -eq $model) {
+        $first = @(([string]$obj.result) -split "`r?`n" | Where-Object { $_.Trim() }) | Select-Object -First 1
+        if ($first -and $first.Length -gt 60) { $first = $first.Substring(0, 60) + '…' }
+        return @{ Ok = $false; ErrorText = ('使用率を取得できません: {0}' -f $first) }
+    }
+    @{ Ok = $true; Model = $model }
+}
+
+function New-ClaudeUsageStartInfo([string]$claudeExe, [string]$configDir, [string]$workingDirectory) {
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $claudeExe
+    # セッション記録を残さず、MCP サーバーも起動しない(起動を軽くするため)
+    foreach ($arg in @('-p', '/usage', '--output-format', 'json', '--no-session-persistence', '--strict-mcp-config')) {
+        $psi.ArgumentList.Add($arg)
+    }
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    # stdin を開いたままにすると -p が標準入力の終端を待ち続けることがあるので、起動直後に閉じる
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.WorkingDirectory = $workingDirectory
+    if ($configDir) {
+        $psi.Environment['CLAUDE_CONFIG_DIR'] = $configDir
+    } else {
+        # 既定の ~/.claude を使う。トレイ自身が継承した CLAUDE_CONFIG_DIR は外す
+        [void]$psi.Environment.Remove('CLAUDE_CONFIG_DIR')
+    }
+    $psi
+}
+
+function Resolve-ClaudeExecutable {
+    $cmd = Get-Command claude -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd) { return $cmd.Source }
+    $fallback = Join-Path $env:USERPROFILE '.local\bin\claude.exe'
+    if (Test-Path -LiteralPath $fallback) { return $fallback }
+    $null
+}
+
+function Get-DefaultClaudeProfiles([string]$ProfilesRoot) {
+    # プロファイルの判定はファイルの有無だけで行い、中身は開かない
+    $found = @()
+    if (Test-Path -LiteralPath $ProfilesRoot) {
+        Get-ChildItem -LiteralPath $ProfilesRoot -Directory -ErrorAction SilentlyContinue |
+            Sort-Object Name |
+            ForEach-Object {
+                if (Test-Path -LiteralPath (Join-Path $_.FullName '.credentials.json')) {
+                    $found += [pscustomobject]@{ Name = $_.Name; Provider = 'claude'; ConfigDir = $_.FullName }
+                }
+            }
+    }
+    if (@($found).Count -gt 0) { return $found }
+    @([pscustomobject]@{ Name = $null; Provider = 'claude'; ConfigDir = $null })
+}
+
+# --- Codex: `codex app-server` の account/rateLimits/read --------------------
+
+function Get-CodexProfile([string]$CodexHome) {
+    # ログイン状態の判定は app-server に任せる。ここでは auth.json の有無だけを見る
+    if (-not (Test-Path -LiteralPath (Join-Path $CodexHome 'auth.json'))) { return @() }
+    @([pscustomobject]@{ Name = 'codex'; Provider = 'codex'; ConfigDir = $null })
+}
+
+$script:CodexExecutableCache = $null
+
+function Resolve-CodexExecutable {
+    if ($script:CodexExecutableCache -and
+        (Test-Path $script:CodexExecutableCache.NodeExe) -and
+        (Test-Path $script:CodexExecutableCache.CodexJs)) {
+        return $script:CodexExecutableCache
+    }
+
+    # -NoProfile 起動だと fnm の PATH 設定が無く codex を解決できないことがあるので、
+    # fnm があれば一度だけ環境を整えてから探す
+    try {
+        $fnmEnv = & fnm env --use-on-cd --shell powershell 2>$null
+        if ($fnmEnv) {
+            $fnmEnv | Out-String -Stream | ForEach-Object {
+                try { Invoke-Expression $_ } catch {}
+            }
+        }
+    } catch {}
+
+    $cmd = Get-Command codex -ErrorAction SilentlyContinue
+    if ($null -eq $cmd) { return $null }
+    $basedir = Split-Path $cmd.Source -Parent
+    $nodeExe = Join-Path $basedir 'node.exe'
+    $codexJs = Join-Path $basedir 'node_modules\@openai\codex\bin\codex.js'
+    if (-not (Test-Path $nodeExe) -or -not (Test-Path $codexJs)) { return $null }
+
+    $script:CodexExecutableCache = [pscustomobject]@{ NodeExe = $nodeExe; CodexJs = $codexJs }
+    $script:CodexExecutableCache
+}
+
+function Send-CodexRpc($stdin, [string]$json) {
+    $stdin.Write($json)
+    $stdin.Write("`n")
+    $stdin.Flush()
+}
+
+function Wait-CodexRpcResponse($stdout, [int]$id, [int]$timeoutMs) {
+    $deadline = [DateTime]::UtcNow.AddMilliseconds($timeoutMs)
+    while ($true) {
+        $remain = [int]([Math]::Max(0, ($deadline - [DateTime]::UtcNow).TotalMilliseconds))
+        if ($remain -le 0) { return $null }
+        $task = $stdout.ReadLineAsync()
+        if (-not $task.Wait($remain)) { return $null }
+        $line = $task.Result
+        if ($null -eq $line) { return $null }
+        try { $obj = $line | ConvertFrom-Json -ErrorAction Stop } catch { continue }
+        if ($obj.PSObject.Properties.Name -contains 'id' -and "$($obj.id)" -eq "$id") { return $obj }
+    }
+}
+
+function Invoke-CodexRateLimitsRpc {
+    $exe = Resolve-CodexExecutable
+    if ($null -eq $exe) { return @{ Ok = $false; ErrorText = 'codex コマンドが見つかりません' } }
+
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $exe.NodeExe
+    $psi.ArgumentList.Add($exe.CodexJs)
+    $psi.ArgumentList.Add('app-server')
+    $psi.ArgumentList.Add('--stdio')
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+
+    $proc = [System.Diagnostics.Process]::new()
+    $proc.StartInfo = $psi
+    try {
+        [void]$proc.Start()
+    } catch {
+        return @{ Ok = $false; ErrorText = 'codex app-server の起動に失敗しました' }
+    }
+
+    try {
+        [void]$proc.StandardError.ReadToEndAsync()
+        $initReq = @{
+            id     = 1
+            method = 'initialize'
+            params = @{ clientInfo = @{ name = 'ai-usage-tray'; version = '0.1.0' } }
+        } | ConvertTo-Json -Compress -Depth 10
+        Send-CodexRpc $proc.StandardInput $initReq
+        $initResp = Wait-CodexRpcResponse $proc.StandardOutput 1 8000
+        if ($null -eq $initResp) { return @{ Ok = $false; ErrorText = 'codex app-server の初期化がタイムアウトしました' } }
+        Send-CodexRpc $proc.StandardInput (@{ method = 'initialized' } | ConvertTo-Json -Compress)
+
+        $rlReq = @{ id = 2; method = 'account/rateLimits/read' } | ConvertTo-Json -Compress
+        Send-CodexRpc $proc.StandardInput $rlReq
+        $rlResp = Wait-CodexRpcResponse $proc.StandardOutput 2 8000
+        if ($null -eq $rlResp) { return @{ Ok = $false; ErrorText = 'account/rateLimits/read がタイムアウトしました' } }
+        if ($rlResp.PSObject.Properties.Name -contains 'error') {
+            return @{ Ok = $false; ErrorText = ('codex エラー: {0}' -f $rlResp.error.message) }
+        }
+        @{ Ok = $true; Data = $rlResp.result }
+    } finally {
+        try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
+        $proc.Dispose()
+    }
+}
+
+function ConvertTo-CodexUsageWindow($raw) {
+    if ($null -eq $raw) { return $null }
+    $resets = $null
+    if ($null -ne $raw.resetsAt) {
+        try { $resets = [DateTimeOffset]::FromUnixTimeSeconds([int64]$raw.resetsAt) } catch { $resets = $null }
+    }
+    [pscustomobject]@{ Utilization = [double]$raw.usedPercent; ResetsAt = $resets }
+}
+
+function ConvertTo-UsageModelFromCodex($raw) {
+    $rl = $raw.rateLimits
+    [pscustomobject]@{
+        FiveHour = ConvertTo-CodexUsageWindow $rl.primary
+        SevenDay = ConvertTo-CodexUsageWindow $rl.secondary
+        Others   = @()
+    }
+}
+
+function Invoke-CodexUsageFetch {
+    $rl = Invoke-CodexRateLimitsRpc
+    if (-not $rl.Ok) { return @{ Ok = $false; ErrorText = $rl.ErrorText } }
+    @{ Ok = $true; Model = (ConvertTo-UsageModelFromCodex $rl.Data) }
+}
+
+# --- 前回値キャッシュ -------------------------------------------------------
+# 取得に失敗したときや再起動直後でも最後に取れた数字を出せるよう、成功時のモデルを
+# %LOCALAPPDATA%\ai-usage-tray\<profile>.json に保存する。中身は使用率とリセット時刻だけ。
+
+function Get-UsageCachePath([string]$cacheRoot, [string]$name) {
+    $fileName = if ([string]::IsNullOrEmpty($name)) { 'default' } else { $name }
+    Join-Path $cacheRoot ('{0}.json' -f $fileName)
+}
+
+function ConvertTo-CacheWindow($w) {
+    if ($null -eq $w) { return $null }
+    # 日時は epoch ミリ秒で持つ(ConvertFrom-Json の日付自動変換に振り回されないため)
+    [ordered]@{
+        Label          = $w.Label
+        Utilization    = $w.Utilization
+        ResetsAtUnixMs = if ($null -ne $w.ResetsAt) { ([DateTimeOffset]$w.ResetsAt).ToUnixTimeMilliseconds() } else { $null }
+    }
+}
+
+function ConvertFrom-CacheWindow($raw, [bool]$withLabel) {
+    if ($null -eq $raw) { return $null }
+    $w = [ordered]@{}
+    if ($withLabel) { $w.Label = [string]$raw.Label }
+    $w.Utilization = if ($null -ne $raw.Utilization) { [double]$raw.Utilization } else { $null }
+    $w.ResetsAt = if ($null -ne $raw.ResetsAtUnixMs) { [DateTimeOffset]::FromUnixTimeMilliseconds([int64]$raw.ResetsAtUnixMs) } else { $null }
+    [pscustomobject]$w
+}
+
+function ConvertTo-UsageCacheJson($model, [DateTimeOffset]$savedAt) {
+    [ordered]@{
+        SavedAtUnixMs = $savedAt.ToUnixTimeMilliseconds()
+        Model         = [ordered]@{
+            FiveHour = ConvertTo-CacheWindow $model.FiveHour
+            SevenDay = ConvertTo-CacheWindow $model.SevenDay
+            Others   = @(@($model.Others) | Where-Object { $null -ne $_ } | ForEach-Object { ConvertTo-CacheWindow $_ })
+        }
+    } | ConvertTo-Json -Depth 6
+}
+
+function ConvertFrom-UsageCacheJson([string]$json) {
+    if ([string]::IsNullOrWhiteSpace($json)) { return $null }
+    try {
+        $obj = $json | ConvertFrom-Json -ErrorAction Stop
+        if ($null -eq $obj.Model -or $null -eq $obj.SavedAtUnixMs) { return $null }
+        @{
+            Model   = [pscustomobject]@{
+                FiveHour = ConvertFrom-CacheWindow $obj.Model.FiveHour $false
+                SevenDay = ConvertFrom-CacheWindow $obj.Model.SevenDay $false
+                Others   = @(@($obj.Model.Others) | Where-Object { $null -ne $_ } | ForEach-Object { ConvertFrom-CacheWindow $_ $true })
+            }
+            SavedAt = [DateTimeOffset]::FromUnixTimeMilliseconds([int64]$obj.SavedAtUnixMs)
+        }
+    } catch { $null }
+}
+
+function Save-UsageCache([string]$path, $model, [DateTimeOffset]$savedAt) {
+    try {
+        $dir = Split-Path -Parent $path
+        if (-not (Test-Path -LiteralPath $dir)) { [void](New-Item -ItemType Directory -Path $dir -Force) }
+        $tmp = "$path.tmp"
+        Set-Content -LiteralPath $tmp -Value (ConvertTo-UsageCacheJson $model $savedAt) -Encoding utf8
+        Move-Item -LiteralPath $tmp -Destination $path -Force
+    } catch {}  # キャッシュは補助機能なので、書けなくても表示は続ける
+}
+
+function Read-UsageCache([string]$path) {
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    try { ConvertFrom-UsageCacheJson (Get-Content -LiteralPath $path -Raw) } catch { $null }
+}
+
+# --- アイコン ---------------------------------------------------------------
+
+function Add-UsageBarSegment($g, [float]$y, $percent, [bool]$stale) {
+    $trackBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(90, 90, 90))
+    try { $g.FillRectangle($trackBrush, 2, $y, 12, 2) } finally { $trackBrush.Dispose() }
+    if ($null -ne $percent) {
+        $fillWidth = [Math]::Max(1.0, 12.0 * ([Math]::Min(100, $percent) / 100.0))
+        # stale(前回値)は長さだけ残してグレーにし、最新値と見分けられるようにする
+        $fillColor = if ($stale) { [System.Drawing.Color]::Silver } else { Get-LevelDrawColor (Get-IconColor $percent) }
+        $fillBrush = [System.Drawing.SolidBrush]::new($fillColor)
+        try { $g.FillRectangle($fillBrush, 2, $y, [float]$fillWidth, 2) } finally { $fillBrush.Dispose() }
+    }
+}
+
+function New-UsageIcon($percent, [bool]$stale = $false, [string]$label = $null, $fiveHourPercent = $null, $sevenDayPercent = $null) {
+    $colorKey = if ($stale) { 'Gray' } else { Get-IconColor $percent }
+    $levelColor = Get-LevelDrawColor $colorKey
+
+    $bmp = [System.Drawing.Bitmap]::new(16, 16)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    try {
+        $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        $fmt = [System.Drawing.StringFormat]::new()
+        $fmt.Alignment = [System.Drawing.StringAlignment]::Center
+        $fmt.LineAlignment = [System.Drawing.StringAlignment]::Center
+        try {
+            if ($label) {
+                # 複数プロファイル時: どのアカウントか分かる英字ラベル(CO/CL/CX 等)と、
+                # 上段=5時間枠/下段=週間枠の 2 本のバーを描く。正確な%はツールチップで見る
+                $backBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(55, 55, 55))
+                try { $g.FillEllipse($backBrush, 0, 0, 15, 15) } finally { $backBrush.Dispose() }
+
+                $font = [System.Drawing.Font]::new('Segoe UI', 5.5, [System.Drawing.FontStyle]::Bold)
+                try {
+                    $g.DrawString($label, $font, [System.Drawing.Brushes]::White, [System.Drawing.RectangleF]::new(0, -5, 16, 16), $fmt)
+                } finally { $font.Dispose() }
+
+                Add-UsageBarSegment $g 9.5 $fiveHourPercent $stale
+                Add-UsageBarSegment $g 12.5 $sevenDayPercent $stale
+            } else {
+                # 単一プロファイル: 背景色で逼迫度、中央に%数字
+                $text = if ($null -eq $percent) { '?' }
+                        elseif ($percent -ge 100) { '!' }
+                        else { [string][int][Math]::Round($percent) }
+                $textBrush = if ($colorKey -eq 'Yellow') { [System.Drawing.Brushes]::Black } else { [System.Drawing.Brushes]::White }
+
+                $backBrush = [System.Drawing.SolidBrush]::new($levelColor)
+                try { $g.FillEllipse($backBrush, 0, 0, 15, 15) } finally { $backBrush.Dispose() }
+
+                $font = [System.Drawing.Font]::new('Segoe UI', 7, [System.Drawing.FontStyle]::Bold)
+                try {
+                    $g.DrawString($text, $font, $textBrush, [System.Drawing.RectangleF]::new(0, 0, 16, 16), $fmt)
+                } finally { $font.Dispose() }
+            }
+        } finally { $fmt.Dispose() }
+    } finally { $g.Dispose() }
+
+    $hIcon = $bmp.GetHicon()
+    [pscustomobject]@{
+        Icon   = [System.Drawing.Icon]::FromHandle($hIcon)
+        Handle = $hIcon
+        Bitmap = $bmp
+    }
+}
+
+function Remove-UsageIcon($bundle) {
+    if ($null -eq $bundle) { return }
+    $bundle.Icon.Dispose()
+    [void][AiUsageTray.NativeMethods]::DestroyIcon($bundle.Handle)
+    $bundle.Bitmap.Dispose()
+}
+
+function Get-ProfileLabel([string]$name, [string]$provider) {
+    # 頭文字だけだと company/client/codex が全部 "C" で衝突するため、Codex は固定ラベル、
+    # それ以外は名前の先頭 2 文字を使う。小文字は 16px で l/i, o/0 が紛らわしいので大文字にする
+    if ([string]::IsNullOrEmpty($name)) { return $null }
+    if ($provider -eq 'codex') { return 'CX' }
+    if ($name.Length -ge 2) { return $name.Substring(0, 2).ToUpper() }
+    $name.ToUpper()
+}
+
+# --- 状態の更新と UI --------------------------------------------------------
+
+function New-ProfileContext($profileDef) {
+    $provider = if ($profileDef.PSObject.Properties.Name -contains 'Provider' -and $profileDef.Provider) {
+        $profileDef.Provider
+    } else {
+        'claude'
+    }
+    $configDir = if ($profileDef.PSObject.Properties.Name -contains 'ConfigDir') { $profileDef.ConfigDir } else { $null }
+    [pscustomobject]@{
+        Name        = $profileDef.Name
+        Provider    = $provider
+        Label       = Get-ProfileLabel $profileDef.Name $provider
+        ConfigDir   = $configDir
+        CachePath   = $null
+        State       = @{
+            Model       = $null
+            LastSuccess = $null
+            IsStale     = $true
+            ErrorText   = $null
+            Notified    = @{}
+            Fetching    = $false
+        }
+        NotifyIcon  = $null
+        IconBundle  = $null
+        DetailItems = @()
+        Timer       = $null
+    }
+}
+
+function Update-UsageState($state, $result, [DateTimeOffset]$now) {
+    # 取得結果を状態に反映する(UI には触らない)。失敗時は前回値を残す
+    if (-not $result.Ok) {
+        $state.IsStale = $true
+        $state.ErrorText = $result.ErrorText
+        return $false
+    }
+    $state.IsStale = $false
+    $state.ErrorText = $null
+    $state.Model = $result.Model
+    $state.LastSuccess = $now
+    $true
+}
+
+function Update-TrayUi($ctx) {
+    $now = [DateTimeOffset]::UtcNow
+    $state = $ctx.State
+
+    # アイコン差し替え(旧ハンドルは破棄)。リセット時刻を過ぎた前回値はバーに出さない
+    $fiveHourPct = if ($null -ne $state.Model) { Get-EffectiveUtilization $state.Model.FiveHour $now } else { $null }
+    $sevenDayPct = if ($null -ne $state.Model) { Get-EffectiveUtilization $state.Model.SevenDay $now } else { $null }
+    $newBundle = New-UsageIcon (Get-DisplayPercent $state.Model) $state.IsStale $ctx.Label $fiveHourPct $sevenDayPct
+    $ctx.NotifyIcon.Icon = $newBundle.Icon
+    Remove-UsageIcon $ctx.IconBundle
+    $ctx.IconBundle = $newBundle
+
+    $tooltip = (Get-TooltipPrefix $ctx.Name) + (Get-TooltipBody $state $now)
+    if ($tooltip.Length -gt 127) { $tooltip = $tooltip.Substring(0, 127) }
+    $ctx.NotifyIcon.Text = $tooltip
+
+    # 詳細メニュー: 5時間枠・週間枠は常に、モデル別の週間枠はあるぶんだけ出す。
+    # Visible はメニューを開いていないと常に false を返すので、表示の切り替えは Available で行う
+    $lines = @(Get-DetailLines $state.Model $now)
+    for ($i = 0; $i -lt $ctx.DetailItems.Count; $i++) {
+        $item = $ctx.DetailItems[$i]
+        if ($i -lt $lines.Count) {
+            $item.Text = $lines[$i]
+            $item.Available = $true
+        } else {
+            $item.Available = $false
+        }
+    }
+}
+
+function Complete-UsageUpdate($ctx, $result) {
+    $ok = Update-UsageState $ctx.State $result ([DateTimeOffset]::UtcNow)
+    if ($ok) {
+        if ($ctx.CachePath) { Save-UsageCache $ctx.CachePath $ctx.State.Model $ctx.State.LastSuccess }
+        $providerLabel = if ($ctx.Provider -eq 'codex') { 'Codex' } else { 'Claude' }
+        $notify = Get-ThresholdNotifications $ctx.State.Model $ctx.State.Notified $script:Config.NotifyThresholds $providerLabel
+        $ctx.State.Notified = $notify.State
+        if (@($notify.Messages).Count -gt 0) {
+            $title = if ($ctx.Name) { '{0} Usage ({1})' -f $providerLabel, $ctx.Name } else { '{0} Usage' -f $providerLabel }
+            $ctx.NotifyIcon.ShowBalloonTip(10000, $title, ($notify.Messages -join "`n"),
+                [System.Windows.Forms.ToolTipIcon]::Warning)
+        }
+    }
+    Update-TrayUi $ctx
+}
+
+function Start-ClaudeUsageFetch($ctx) {
+    $exe = Resolve-ClaudeExecutable
+    if ($null -eq $exe) {
+        Complete-UsageUpdate $ctx @{ Ok = $false; ErrorText = 'claude コマンドが見つかりません' }
+        return
+    }
+    $workDir = [System.IO.Path]::GetTempPath()
+    if (-not (Test-Path -LiteralPath $workDir)) { $workDir = $env:USERPROFILE }
+
+    $proc = [System.Diagnostics.Process]::new()
+    $proc.StartInfo = New-ClaudeUsageStartInfo $exe $ctx.ConfigDir $workDir
+    try {
+        [void]$proc.Start()
+    } catch {
+        $proc.Dispose()
+        Complete-UsageUpdate $ctx @{ Ok = $false; ErrorText = 'claude の起動に失敗しました' }
+        return
+    }
+    try { $proc.StandardInput.Close() } catch {}
+    $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+    [void]$proc.StandardError.ReadToEndAsync()  # パイプが詰まって止まらないよう読み捨てる
+    $ctx.State.Fetching = $true
+
+    # UI スレッドを塞がないよう、終了待ちは WinForms タイマーでポーリングする
+    $startedAt = [DateTime]::UtcNow
+    $capturedCtx = $ctx
+    $watch = [System.Windows.Forms.Timer]::new()
+    $watch.Interval = 500
+    $watch.Add_Tick({
+        $result = $null
+        if (-not $proc.HasExited) {
+            if (([DateTime]::UtcNow - $startedAt).TotalSeconds -lt 120) { return }
+            try { $proc.Kill($true) } catch {}
+            $result = @{ Ok = $false; ErrorText = 'claude /usage がタイムアウトしました' }
+        }
+        $watch.Stop()
+        $watch.Dispose()
+        if ($null -eq $result) {
+            $stdout = if ($stdoutTask.Wait(3000)) { $stdoutTask.Result } else { '' }
+            $result = ConvertFrom-ClaudeUsageOutput $stdout ([DateTimeOffset]::UtcNow)
+        }
+        $proc.Dispose()
+        $capturedCtx.State.Fetching = $false
+        Complete-UsageUpdate $capturedCtx $result
+    }.GetNewClosure())
+    $watch.Start()
+}
+
+function Update-UsageTick($ctx) {
+    $ctx.Timer.Interval = [int]([timespan]::FromMinutes($script:Config.PollMinutes).TotalMilliseconds)
+    if ($ctx.State.Fetching) { return }
+    if ($ctx.Provider -eq 'codex') {
+        Complete-UsageUpdate $ctx (Invoke-CodexUsageFetch)
+    } else {
+        Start-ClaudeUsageFetch $ctx
+    }
+}
+
+function New-ProfileTrayIcon($ctx, [int]$initialDelayMs) {
+    $ctx.NotifyIcon = [System.Windows.Forms.NotifyIcon]::new()
+    $ctx.IconBundle = New-UsageIcon $null $true $ctx.Label
+    $ctx.NotifyIcon.Icon = $ctx.IconBundle.Icon
+    $providerLabel = if ($ctx.Provider -eq 'codex') { 'Codex' } else { 'Claude' }
+    $ctx.NotifyIcon.Text = (Get-TooltipPrefix $ctx.Name) + "$providerLabel Usage: 取得中..."
+
+    $menu = [System.Windows.Forms.ContextMenuStrip]::new()
+    $detailItems = @()
+    foreach ($i in 1..5) {
+        $item = [System.Windows.Forms.ToolStripMenuItem]::new('—')
+        $item.Enabled = $false
+        $detailItems += $item
+        [void]$menu.Items.Add($item)
+    }
+    $ctx.DetailItems = $detailItems
+    [void]$menu.Items.Add([System.Windows.Forms.ToolStripSeparator]::new())
+
+    # $ctx をクロージャに固定(foreach のループ変数使い回しを避ける)
+    $capturedCtx = $ctx
+    $refreshItem = [System.Windows.Forms.ToolStripMenuItem]::new('今すぐ更新')
+    $refreshItem.Add_Click({ Update-UsageTick $capturedCtx }.GetNewClosure())
+    [void]$menu.Items.Add($refreshItem)
+    $usageUrl = if ($ctx.Provider -eq 'codex') { 'https://chatgpt.com/codex/settings/usage' } else { 'https://claude.ai/settings/usage' }
+    $openItemLabel = if ($ctx.Provider -eq 'codex') { 'ChatGPT の Codex 使用状況を開く' } else { 'claude.ai の使用状況を開く' }
+    $openItem = [System.Windows.Forms.ToolStripMenuItem]::new($openItemLabel)
+    $openItem.Add_Click({ Start-Process $usageUrl }.GetNewClosure())
+    [void]$menu.Items.Add($openItem)
+    [void]$menu.Items.Add([System.Windows.Forms.ToolStripSeparator]::new())
+    $exitItem = [System.Windows.Forms.ToolStripMenuItem]::new('終了')
+    $exitItem.Add_Click({ [System.Windows.Forms.Application]::Exit() })
+    [void]$menu.Items.Add($exitItem)
+    $ctx.NotifyIcon.ContextMenuStrip = $menu
+    $ctx.NotifyIcon.Visible = $true
+
+    # 前回値があれば、初回取得を待たずに表示する
+    if ($null -ne $ctx.State.Model) { Update-TrayUi $ctx }
+
+    $timer = [System.Windows.Forms.Timer]::new()
+    $timer.Interval = [Math]::Max(1, $initialDelayMs)  # 以降は Update-UsageTick が再設定
+    $timer.Add_Tick({ Update-UsageTick $capturedCtx }.GetNewClosure())
+    $ctx.Timer = $timer
+    $ctx.Timer.Start()
+}
+
+function Start-UsageTray {
+    $createdNew = $false
+    $mutex = [System.Threading.Mutex]::new($true, 'Local\AiUsageTray', [ref]$createdNew)
+    if (-not $createdNew) { return }  # 二重起動: 黙って終了
+    try {
+        $script:Config = @{
+            PollMinutes      = $PollMinutes
+            NotifyThresholds = $NotifyThresholds
+            CacheRoot        = Join-Path $env:LOCALAPPDATA 'ai-usage-tray'
+        }
+
+        $profileDefs = if ($Profiles) {
+            $Profiles
+        } else {
+            $claudeProfiles = Get-DefaultClaudeProfiles -ProfilesRoot (Join-Path $env:USERPROFILE '.claude-profiles')
+            $codexProfiles = if ($NoCodex) { @() } else { Get-CodexProfile -CodexHome (Join-Path $env:USERPROFILE '.codex') }
+            @($claudeProfiles) + @($codexProfiles)
+        }
+
+        $index = 0
+        $script:Contexts = foreach ($def in $profileDefs) {
+            $ctx = New-ProfileContext $def
+            $ctx.CachePath = Get-UsageCachePath $script:Config.CacheRoot $ctx.Name
+            $cached = Read-UsageCache $ctx.CachePath
+            if ($null -ne $cached) {
+                $ctx.State.Model = $cached.Model
+                $ctx.State.LastSuccess = $cached.SavedAt
+            }
+            # claude を同時に何本も起動すると重いので、初回取得を 20 秒ずつずらす
+            New-ProfileTrayIcon $ctx (2000 + 20000 * $index)
+            $index++
+            $ctx
+        }
+
+        [System.Windows.Forms.Application]::Run([System.Windows.Forms.ApplicationContext]::new())
+    } finally {
+        foreach ($ctx in $script:Contexts) {
+            if ($ctx.Timer) { $ctx.Timer.Stop(); $ctx.Timer.Dispose() }
+            if ($ctx.NotifyIcon) { $ctx.NotifyIcon.Visible = $false; $ctx.NotifyIcon.Dispose() }
+            Remove-UsageIcon $ctx.IconBundle
+        }
+        $mutex.ReleaseMutex()
+        $mutex.Dispose()
+    }
+}
+
+if ($LoadFunctionsOnly) { return }
+Start-UsageTray

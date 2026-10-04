@@ -1,0 +1,376 @@
+BeforeAll {
+    $scriptPath = Join-Path $PSScriptRoot '..' 'ai-usage-tray.ps1'
+    . $scriptPath -LoadFunctionsOnly
+
+    # `claude -p /usage --output-format json` の実出力(2026-09 時点)を元にしたサンプル
+    $script:tokyo = [TimeZoneInfo]::FindSystemTimeZoneById('Asia/Tokyo')
+    $script:now = [DateTimeOffset]::new([datetime]::new(2026, 9, 25, 12, 0, 0), [timespan]::FromHours(9))
+    $script:usageText = @'
+You are currently using your subscription to power your Claude Code usage
+
+Current session: 13% used · resets Sep 25, 10:30pm (Asia/Tokyo)
+Current week (all models): 41% used · resets Sep 28, 4pm (Asia/Tokyo)
+Current week (Fable): 15% used · resets Sep 28, 4pm (Asia/Tokyo)
+
+What's contributing to your limits usage?
+Last 24h · 1336 requests · 3 sessions
+  85% of your usage was at >150k context
+'@
+}
+
+Describe 'Get-IconColor' {
+    It '60%未満は Green / 60-85% は Yellow / 85%超は Red / null は Gray' {
+        Get-IconColor 59.9 | Should -Be 'Green'
+        Get-IconColor 60 | Should -Be 'Yellow'
+        Get-IconColor 85 | Should -Be 'Yellow'
+        Get-IconColor 85.1 | Should -Be 'Red'
+        Get-IconColor $null | Should -Be 'Gray'
+    }
+}
+
+Describe 'Get-DisplayPercent' {
+    It '5h と週の大きい方を返す' {
+        $model = [pscustomobject]@{
+            FiveHour = [pscustomobject]@{ Utilization = 20.0 }
+            SevenDay = [pscustomobject]@{ Utilization = 70.0 }
+        }
+        Get-DisplayPercent $model | Should -Be 70.0
+    }
+    It '欠損・モデル null でも落ちない' {
+        Get-DisplayPercent ([pscustomobject]@{ FiveHour = $null; SevenDay = $null }) | Should -BeNullOrEmpty
+        Get-DisplayPercent $null | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'ConvertFrom-UsageResetText' {
+    It '日付と時刻(分なし)をタイムゾーン付きで読む' {
+        $t = ConvertFrom-UsageResetText 'Sep 28, 4pm (Asia/Tokyo)' $script:now
+        $t | Should -Be ([DateTimeOffset]::new([datetime]::new(2026, 9, 28, 16, 0, 0), [timespan]::FromHours(9)))
+    }
+    It '分ありの時刻を読む' {
+        $t = ConvertFrom-UsageResetText 'Sep 25, 10:30pm (Asia/Tokyo)' $script:now
+        $t | Should -Be ([DateTimeOffset]::new([datetime]::new(2026, 9, 25, 22, 30, 0), [timespan]::FromHours(9)))
+    }
+    It '12am は 0 時、12pm は 12 時' {
+        (ConvertFrom-UsageResetText 'Sep 26, 12am (Asia/Tokyo)' $script:now).Hour | Should -Be 0
+        (ConvertFrom-UsageResetText 'Sep 26, 12pm (Asia/Tokyo)' $script:now).Hour | Should -Be 12
+    }
+    It '別のタイムゾーンでも UTC 上の時刻は正しい' {
+        $t = ConvertFrom-UsageResetText 'Sep 28, 4pm (UTC)' $script:now
+        $t.UtcDateTime | Should -Be ([datetime]::new(2026, 9, 28, 16, 0, 0))
+    }
+    It '年またぎ(12月に 1月の日付)は翌年とみなす' {
+        $dec = [DateTimeOffset]::new([datetime]::new(2026, 12, 30, 12, 0, 0), [timespan]::FromHours(9))
+        (ConvertFrom-UsageResetText 'Jan 2, 5am (Asia/Tokyo)' $dec).Year | Should -Be 2027
+    }
+    It '日付が無ければ今日、過ぎていれば明日' {
+        (ConvertFrom-UsageResetText '10:30pm (Asia/Tokyo)' $script:now).Day | Should -Be 25
+        (ConvertFrom-UsageResetText '9am (Asia/Tokyo)' $script:now).Day | Should -Be 26
+    }
+    It '読めない文字列や存在しない日付は null' {
+        ConvertFrom-UsageResetText 'tomorrow' $script:now | Should -BeNullOrEmpty
+        ConvertFrom-UsageResetText 'Feb 30, 4pm (Asia/Tokyo)' $script:now | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'ConvertFrom-ClaudeUsageText' {
+    It 'セッション・週間(全モデル)・モデル別の週間枠を読み分ける' {
+        $model = ConvertFrom-ClaudeUsageText $script:usageText $script:now
+        $model.FiveHour.Utilization | Should -Be 13
+        $model.FiveHour.ResetsAt.Hour | Should -Be 22
+        $model.SevenDay.Utilization | Should -Be 41
+        @($model.Others).Count | Should -Be 1
+        $model.Others[0].Label | Should -Be '週間 (Fable)'
+        $model.Others[0].Utilization | Should -Be 15
+    }
+    It 'リセット時刻が無い行(枠が始まっていない)も読む' {
+        $model = ConvertFrom-ClaudeUsageText "Current session: 0% used`nCurrent week (all models): 59% used · resets Sep 28, 5am (Asia/Tokyo)" $script:now
+        $model.FiveHour.Utilization | Should -Be 0
+        $model.FiveHour.ResetsAt | Should -BeNullOrEmpty
+        $model.SevenDay.Utilization | Should -Be 59
+    }
+    It '小数の%も読む' {
+        (ConvertFrom-ClaudeUsageText 'Current session: 12.5% used' $script:now).FiveHour.Utilization | Should -Be 12.5
+    }
+    It '使用率の行が無ければ null' {
+        ConvertFrom-ClaudeUsageText 'Not logged in · Please run /login' $script:now | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'ConvertFrom-ClaudeUsageOutput' {
+    It 'JSON の result から使用率を取り出す' {
+        $json = @{ type = 'result'; is_error = $false; num_turns = 0; result = $script:usageText } | ConvertTo-Json -Compress
+        $r = ConvertFrom-ClaudeUsageOutput $json $script:now
+        $r.Ok | Should -BeTrue
+        $r.Model.SevenDay.Utilization | Should -Be 41
+    }
+    It 'JSON の前に余計な行があっても読める' {
+        $json = "warning: something`n" + (@{ is_error = $false; result = $script:usageText } | ConvertTo-Json -Compress)
+        (ConvertFrom-ClaudeUsageOutput $json $script:now).Ok | Should -BeTrue
+    }
+    It '使用率が無い結果は、先頭行をエラー文にする' {
+        $json = @{ is_error = $false; result = "Not logged in · Please run /login`n" } | ConvertTo-Json -Compress
+        $r = ConvertFrom-ClaudeUsageOutput $json $script:now
+        $r.Ok | Should -BeFalse
+        $r.ErrorText | Should -Be '使用率を取得できません: Not logged in · Please run /login'
+    }
+    It 'is_error なら使用率行があっても失敗扱い' {
+        $json = @{ is_error = $true; result = 'Current session: 10% used' } | ConvertTo-Json -Compress
+        (ConvertFrom-ClaudeUsageOutput $json $script:now).Ok | Should -BeFalse
+    }
+    It 'JSON でなければ解釈できないエラー' {
+        $r = ConvertFrom-ClaudeUsageOutput 'boom' $script:now
+        $r.Ok | Should -BeFalse
+        $r.ErrorText | Should -Match '解釈できません'
+    }
+    It '長いエラー文は切り詰める' {
+        $json = @{ is_error = $false; result = ('x' * 200) } | ConvertTo-Json -Compress
+        (ConvertFrom-ClaudeUsageOutput $json $script:now).ErrorText.Length | Should -BeLessOrEqual 80
+    }
+}
+
+Describe 'New-ClaudeUsageStartInfo' {
+    It 'モデルを呼ばない /usage を、セッションも MCP も残さずに実行する' {
+        $psi = New-ClaudeUsageStartInfo 'C:\bin\claude.exe' 'C:\u\.claude-profiles\client' 'C:\tmp'
+        $psi.FileName | Should -Be 'C:\bin\claude.exe'
+        @($psi.ArgumentList) | Should -Be @('-p', '/usage', '--output-format', 'json', '--no-session-persistence', '--strict-mcp-config')
+        $psi.Environment['CLAUDE_CONFIG_DIR'] | Should -Be 'C:\u\.claude-profiles\client'
+        $psi.CreateNoWindow | Should -BeTrue
+        $psi.RedirectStandardInput | Should -BeTrue
+        $psi.WorkingDirectory | Should -Be 'C:\tmp'
+    }
+    It 'configDir が null なら親プロセス由来の CLAUDE_CONFIG_DIR を外す' {
+        $backup = $env:CLAUDE_CONFIG_DIR
+        try {
+            $env:CLAUDE_CONFIG_DIR = 'C:\somewhere'
+            $psi = New-ClaudeUsageStartInfo 'claude.exe' $null 'C:\tmp'
+            $psi.Environment.ContainsKey('CLAUDE_CONFIG_DIR') | Should -BeFalse
+        } finally {
+            $env:CLAUDE_CONFIG_DIR = $backup
+        }
+    }
+}
+
+Describe 'Get-DefaultClaudeProfiles' {
+    It 'ProfilesRoot が無ければ既定の 1 件(ConfigDir なし)' {
+        $p = @(Get-DefaultClaudeProfiles (Join-Path $TestDrive 'none'))
+        $p.Count | Should -Be 1
+        $p[0].Name | Should -BeNullOrEmpty
+        $p[0].ConfigDir | Should -BeNullOrEmpty
+    }
+    It '.credentials.json を持つディレクトリを名前順に列挙し、中身は読まない' {
+        $root = Join-Path $TestDrive 'profiles'
+        foreach ($n in 'company', 'client', 'empty') { New-Item -ItemType Directory -Path (Join-Path $root $n) -Force | Out-Null }
+        # 中身が JSON でなくても検出される = ファイルを開いていない
+        Set-Content (Join-Path $root 'company\.credentials.json') 'not json'
+        Set-Content (Join-Path $root 'client\.credentials.json') 'not json'
+        $p = @(Get-DefaultClaudeProfiles $root)
+        $p.Name | Should -Be @('client', 'company')
+        $p[0].ConfigDir | Should -Be (Join-Path $root 'client')
+        $p[0].Provider | Should -Be 'claude'
+    }
+}
+
+Describe 'Get-CodexProfile' {
+    It 'auth.json があれば codex プロファイルを返す(中身は読まない)' {
+        $home1 = Join-Path $TestDrive 'codex1'
+        New-Item -ItemType Directory -Path $home1 -Force | Out-Null
+        Set-Content (Join-Path $home1 'auth.json') 'not json'
+        $p = @(Get-CodexProfile $home1)
+        $p.Count | Should -Be 1
+        $p[0].Provider | Should -Be 'codex'
+    }
+    It 'auth.json が無ければ空' {
+        @(Get-CodexProfile (Join-Path $TestDrive 'codex-none')).Count | Should -Be 0
+    }
+}
+
+Describe 'ConvertTo-UsageModelFromCodex' {
+    It 'primary/secondary を FiveHour/SevenDay にマップする' {
+        $raw = [pscustomobject]@{ rateLimits = [pscustomobject]@{
+                primary   = [pscustomobject]@{ usedPercent = 12; resetsAt = 1789000000 }
+                secondary = [pscustomobject]@{ usedPercent = 71; resetsAt = $null }
+            } }
+        $model = ConvertTo-UsageModelFromCodex $raw
+        $model.FiveHour.Utilization | Should -Be 12
+        $model.FiveHour.ResetsAt | Should -Be ([DateTimeOffset]::FromUnixTimeSeconds(1789000000))
+        $model.SevenDay.Utilization | Should -Be 71
+        $model.SevenDay.ResetsAt | Should -BeNullOrEmpty
+        @($model.Others).Count | Should -Be 0
+    }
+}
+
+Describe 'Get-TooltipText / Get-TooltipBody' {
+    BeforeAll {
+        $script:noon = [DateTimeOffset]::new([datetime]::Today.AddHours(12))
+        $script:model = [pscustomobject]@{
+            FiveHour = [pscustomobject]@{ Utilization = 10.0; ResetsAt = $script:noon.AddHours(2) }
+            SevenDay = [pscustomobject]@{ Utilization = 90.0; ResetsAt = $script:noon.AddHours(3) }
+        }
+    }
+    It '両ウィンドウの%とリセット時刻を出す' {
+        Get-TooltipText $script:model $script:noon $null | Should -Be '5h 10% → 14:00 | 週 90% → 15:00'
+    }
+    It 'リセット時刻が無ければ%だけ出す' {
+        $m = [pscustomobject]@{ FiveHour = [pscustomobject]@{ Utilization = 0.0; ResetsAt = $null }; SevenDay = $null }
+        Get-TooltipText $m $script:noon $null | Should -Be '5h 0% | 週 ?'
+    }
+    It 'stale 時は時点を付け、リセット時刻を過ぎた枠は リセット済' {
+        $m = [pscustomobject]@{
+            FiveHour = [pscustomobject]@{ Utilization = 55.0; ResetsAt = $script:noon.AddMinutes(-10) }
+            SevenDay = [pscustomobject]@{ Utilization = 90.0; ResetsAt = $script:noon.AddHours(2) }
+        }
+        $stale = $script:noon.AddHours(-1)
+        Get-TooltipText $m $script:noon $stale |
+            Should -Be ('5h リセット済 | 週 90% → 14:00 (' + $stale.ToLocalTime().ToString('HH:mm') + '時点)')
+    }
+    It 'モデルが無くエラーがあればエラー文だけ' {
+        Get-TooltipBody @{ Model = $null; LastSuccess = $null; IsStale = $true; ErrorText = 'err' } $script:noon | Should -Be 'err'
+    }
+    It '前回値があればエラー時も数字を残す' {
+        $last = $script:noon.AddHours(-1)
+        $state = @{ Model = $script:model; LastSuccess = $last; IsStale = $true; ErrorText = 'e' }
+        Get-TooltipBody $state $script:noon |
+            Should -Be ('5h 10% → 14:00 | 週 90% → 15:00 (' + $last.ToLocalTime().ToString('HH:mm') + '時点) ※e')
+    }
+}
+
+Describe 'Get-DetailLines' {
+    It '5時間枠・週間枠に続けてモデル別の枠を出す' {
+        $noon = [DateTimeOffset]::new([datetime]::Today.AddHours(12))
+        $model = [pscustomobject]@{
+            FiveHour = [pscustomobject]@{ Utilization = 42.0; ResetsAt = $noon.AddHours(2) }
+            SevenDay = $null
+            Others   = @([pscustomobject]@{ Label = '週間 (Fable)'; Utilization = 15.0; ResetsAt = $noon.AddHours(-1) })
+        }
+        Get-DetailLines $model $noon | Should -Be @('5時間枠: 42%（リセット 14:00）', '週間枠: —', '週間 (Fable): 15%（リセット済）')
+    }
+    It 'モデル null でも 2 行出す' {
+        @(Get-DetailLines $null ([DateTimeOffset]::UtcNow)).Count | Should -Be 2
+    }
+}
+
+Describe 'Get-ThresholdNotifications' {
+    BeforeAll {
+        function New-Model($h, $d) {
+            [pscustomobject]@{
+                FiveHour = [pscustomobject]@{ Utilization = $h }
+                SevenDay = [pscustomobject]@{ Utilization = $d }
+            }
+        }
+    }
+    It '閾値を跨いだら 1 回だけ通知する' {
+        $r1 = Get-ThresholdNotifications (New-Model 81 10) @{} @(80, 95)
+        @($r1.Messages).Count | Should -Be 1
+        $r2 = Get-ThresholdNotifications (New-Model 82 10) $r1.State @(80, 95)
+        @($r2.Messages).Count | Should -Be 0
+    }
+    It 'リセットで使用率が下がると再武装される' {
+        $r1 = Get-ThresholdNotifications (New-Model 81 10) @{} @(80)
+        $r2 = Get-ThresholdNotifications (New-Model 5 10) $r1.State @(80)
+        $r3 = Get-ThresholdNotifications (New-Model 81 10) $r2.State @(80)
+        @($r3.Messages).Count | Should -Be 1
+    }
+    It 'providerLabel が本文に入る' {
+        (Get-ThresholdNotifications (New-Model 10 96) @{} @(95) 'Codex').Messages[0] | Should -Match '^Codex 週間枠'
+    }
+}
+
+Describe 'Update-UsageState' {
+    It '成功なら最新値にし、失敗なら前回値を残してエラー文を立てる' {
+        $state = (New-ProfileContext ([pscustomobject]@{ Name = 'company' })).State
+        $m = [pscustomobject]@{ FiveHour = $null; SevenDay = $null; Others = @() }
+        $t = [DateTimeOffset]::UtcNow
+        Update-UsageState $state @{ Ok = $true; Model = $m } $t | Should -BeTrue
+        $state.IsStale | Should -BeFalse
+        $state.LastSuccess | Should -Be $t
+        Update-UsageState $state @{ Ok = $false; ErrorText = 'x' } $t.AddMinutes(10) | Should -BeFalse
+        $state.IsStale | Should -BeTrue
+        $state.Model | Should -Be $m
+        $state.LastSuccess | Should -Be $t
+        $state.ErrorText | Should -Be 'x'
+    }
+}
+
+Describe '使用状況キャッシュ' {
+    BeforeAll {
+        $script:saved = [DateTimeOffset]::FromUnixTimeMilliseconds(1789000000000)
+        $script:cacheModel = [pscustomobject]@{
+            FiveHour = [pscustomobject]@{ Utilization = 55.5; ResetsAt = [DateTimeOffset]::FromUnixTimeMilliseconds(1789003600000) }
+            SevenDay = [pscustomobject]@{ Utilization = 90.0; ResetsAt = $null }
+            Others   = @([pscustomobject]@{ Label = '週間 (Fable)'; Utilization = 15.0; ResetsAt = $null })
+        }
+    }
+    It 'JSON を往復してもモデルと保存時刻が保たれる' {
+        $back = ConvertFrom-UsageCacheJson (ConvertTo-UsageCacheJson $script:cacheModel $script:saved)
+        $back.SavedAt | Should -Be $script:saved
+        $back.Model.FiveHour.Utilization | Should -Be 55.5
+        $back.Model.FiveHour.ResetsAt | Should -Be $script:cacheModel.FiveHour.ResetsAt
+        $back.Model.SevenDay.ResetsAt | Should -BeNullOrEmpty
+        @($back.Model.Others).Count | Should -Be 1
+        $back.Model.Others[0].Label | Should -Be '週間 (Fable)'
+    }
+    It 'Others が空でも往復できる' {
+        $m = [pscustomobject]@{ FiveHour = $null; SevenDay = $null; Others = @() }
+        @((ConvertFrom-UsageCacheJson (ConvertTo-UsageCacheJson $m $script:saved)).Model.Others).Count | Should -Be 0
+    }
+    It '壊れた JSON や空文字なら null' {
+        ConvertFrom-UsageCacheJson '{{{' | Should -BeNullOrEmpty
+        ConvertFrom-UsageCacheJson '' | Should -BeNullOrEmpty
+        ConvertFrom-UsageCacheJson '{"Foo":1}' | Should -BeNullOrEmpty
+    }
+    It 'ファイルに保存して読み戻せる(ディレクトリが無ければ作る)' {
+        $path = Join-Path $TestDrive 'cache\company.json'
+        Save-UsageCache $path $script:cacheModel $script:saved
+        (Read-UsageCache $path).Model.SevenDay.Utilization | Should -Be 90.0
+        Test-Path "$path.tmp" | Should -BeFalse
+    }
+    It 'キャッシュパスはプロファイル名、名前なしなら default' {
+        Get-UsageCachePath 'C:\c' 'client' | Should -Be 'C:\c\client.json'
+        Get-UsageCachePath 'C:\c' $null | Should -Be 'C:\c\default.json'
+    }
+}
+
+Describe 'Get-ProfileLabel / New-ProfileContext' {
+    It 'Claude は先頭 2 文字を大文字、Codex は CX、名前なしは null' {
+        Get-ProfileLabel 'client' 'claude' | Should -Be 'CL'
+        Get-ProfileLabel 'anything' 'codex' | Should -Be 'CX'
+        Get-ProfileLabel $null 'claude' | Should -BeNullOrEmpty
+        Get-ProfileLabel 'a' 'claude' | Should -Be 'A'
+    }
+    It 'Provider 未指定なら claude、ConfigDir を引き継ぐ' {
+        $ctx = New-ProfileContext ([pscustomobject]@{ Name = 'company'; ConfigDir = 'C:\x' })
+        $ctx.Provider | Should -Be 'claude'
+        $ctx.ConfigDir | Should -Be 'C:\x'
+        $ctx.State.Fetching | Should -BeFalse
+    }
+}
+
+Describe 'New-UsageIcon / Add-UsageBarSegment' {
+    It '各種の組み合わせで Icon を生成・破棄できる' {
+        foreach ($case in @(
+                @(62, $false, $null, $null, $null),
+                @($null, $true, $null, $null, $null),
+                @(100, $false, $null, $null, $null),
+                @(71, $false, 'CL', 12, 71),
+                @($null, $true, 'CX', $null, $null),
+                @(46, $true, 'CO', 46, $null))) {
+            $bundle = New-UsageIcon $case[0] $case[1] $case[2] $case[3] $case[4]
+            $bundle.Icon | Should -BeOfType [System.Drawing.Icon]
+            { Remove-UsageIcon $bundle } | Should -Not -Throw
+        }
+        { Remove-UsageIcon $null } | Should -Not -Throw
+    }
+    It 'stale でも前回値があればグレーで描く' {
+        $bmp = [System.Drawing.Bitmap]::new(16, 16)
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        try {
+            Add-UsageBarSegment $g 9.5 100 $true
+            $px = $bmp.GetPixel(8, 10)
+            ($px.R -eq $px.G -and $px.G -eq $px.B) | Should -BeTrue
+            $px.R | Should -BeGreaterThan 90
+        } finally {
+            $g.Dispose(); $bmp.Dispose()
+        }
+    }
+}
