@@ -40,7 +40,12 @@ function Add-Result([string]$id, [string]$status, [string]$detail) {
 
 function Format-UsageSummary($model) {
     $pct = { param($w) if ($null -eq $w -or $null -eq $w.Utilization) { '?' } else { '{0}%' -f [Math]::Round($w.Utilization) } }
-    'session={0} week={1}' -f (& $pct $model.FiveHour), (& $pct $model.SevenDay)
+    $text = 'session={0} week={1}' -f (& $pct $model.FiveHour), (& $pct $model.SevenDay)
+    # モデル別の週間枠(Fable など)があれば続けて出す。空白を含む名前は詰める
+    foreach ($o in Get-ModelWindows $model) {
+        $text += ' {0}={1}' -f ((Get-WindowShortLabel $o.Label) -replace '\s', ''), (& $pct $o)
+    }
+    $text
 }
 
 function Get-ProfileLabelForCheck($profileDef) {

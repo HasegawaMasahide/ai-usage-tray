@@ -169,9 +169,23 @@ function Get-LevelDrawColor([string]$colorKey) {
     }
 }
 
+function Get-ModelWindows($model) {
+    # モデル別の週間枠(Fable など)。Codex や、モデル別の枠が無いアカウントでは空
+    if ($null -eq $model) { return @() }
+    @(@($model.Others) | Where-Object { $null -ne $_ })
+}
+
+function Get-WindowShortLabel([string]$label) {
+    # '週間 (Fable)' → 'Fable'。ツールチップは 127 文字までなので短い名前で出す
+    $m = [regex]::Match($label, '^週間 \((?<name>.+)\)$')
+    if ($m.Success) { return $m.Groups['name'].Value }
+    $label
+}
+
 function Get-DisplayPercent($model) {
+    # モデル別の週間枠も含め、いちばん逼迫している枠の使用率。Fable だけ上限に達していても見落とさない
     if ($null -eq $model) { return $null }
-    $values = @($model.FiveHour, $model.SevenDay) |
+    $values = @($model.FiveHour, $model.SevenDay) + @(Get-ModelWindows $model) |
         Where-Object { $null -ne $_ -and $null -ne $_.Utilization } |
         ForEach-Object { $_.Utilization }
     if (@($values).Count -eq 0) { return $null }
@@ -184,6 +198,13 @@ function Get-EffectiveUtilization($window, [DateTimeOffset]$now) {
     $window.Utilization
 }
 
+function Get-ModelWeekPercent($model, [DateTimeOffset]$now) {
+    # アイコンの 3 本目のバー: モデル別の週間枠のうち、いちばん逼迫しているもの
+    $values = @(Get-ModelWindows $model | ForEach-Object { Get-EffectiveUtilization $_ $now } | Where-Object { $null -ne $_ })
+    if ($values.Count -eq 0) { return $null }
+    ($values | Measure-Object -Maximum).Maximum
+}
+
 function Format-ResetTime([DateTimeOffset]$resetsAt, [DateTimeOffset]$now) {
     $local = $resetsAt.ToLocalTime()
     if ($local.Date -eq $now.ToLocalTime().Date) { return $local.ToString('HH:mm') }
@@ -191,9 +212,12 @@ function Format-ResetTime([DateTimeOffset]$resetsAt, [DateTimeOffset]$now) {
 }
 
 function Get-TooltipText($model, [DateTimeOffset]$now, $staleSince) {
-    $parts = foreach ($def in @(
-            @{ Label = '5h'; Window = $model.FiveHour },
-            @{ Label = '週'; Window = $model.SevenDay })) {
+    $defs = @(
+        @{ Label = '5h'; Window = $model.FiveHour },
+        @{ Label = '週'; Window = $model.SevenDay }
+    )
+    foreach ($o in Get-ModelWindows $model) { $defs += @{ Label = (Get-WindowShortLabel $o.Label); Window = $o } }
+    $parts = foreach ($def in $defs) {
         $w = $def.Window
         if ($null -eq $w -or $null -eq $w.Utilization) {
             '{0} ?' -f $def.Label
@@ -253,9 +277,12 @@ function Get-DetailLines($model, [DateTimeOffset]$now) {
 function Get-ThresholdNotifications($model, [hashtable]$notified, [double[]]$thresholds, [string]$providerLabel = 'Claude') {
     $messages = @()
     $state = @{}
-    foreach ($def in @(
-            @{ Key = 'five_hour'; Label = '5時間枠'; Window = $model.FiveHour },
-            @{ Key = 'seven_day'; Label = '週間枠'; Window = $model.SevenDay })) {
+    $defs = @(
+        @{ Key = 'five_hour'; Label = '5時間枠'; Window = $model.FiveHour },
+        @{ Key = 'seven_day'; Label = '週間枠'; Window = $model.SevenDay }
+    )
+    foreach ($o in Get-ModelWindows $model) { $defs += @{ Key = ('model:{0}' -f $o.Label); Label = $o.Label; Window = $o } }
+    foreach ($def in $defs) {
         $w = $def.Window
         if ($null -eq $w -or $null -eq $w.Utilization) { continue }
         foreach ($th in $thresholds) {
@@ -662,7 +689,7 @@ function Add-UsageBarSegment($g, [float]$y, $percent, [bool]$stale) {
     }
 }
 
-function New-UsageIcon($percent, [bool]$stale = $false, [string]$label = $null, $fiveHourPercent = $null, $sevenDayPercent = $null) {
+function New-UsageIcon($percent, [bool]$stale = $false, [string]$label = $null, $fiveHourPercent = $null, $sevenDayPercent = $null, $modelWeekPercent = $null, [bool]$showModelBar = $false) {
     $colorKey = if ($stale) { 'Gray' } else { Get-IconColor $percent }
     $levelColor = Get-LevelDrawColor $colorKey
 
@@ -676,17 +703,26 @@ function New-UsageIcon($percent, [bool]$stale = $false, [string]$label = $null, 
         try {
             if ($label) {
                 # 複数プロファイル時: どのアカウントか分かる英字ラベル(CO/CL/CX 等)と、
-                # 上段=5時間枠/下段=週間枠の 2 本のバーを描く。正確な%はツールチップで見る
+                # 上から 5時間枠・週間枠・モデル別の週間枠(Fable など。あるアカウントだけ)のバーを描く。
+                # 正確な%はツールチップで見る
                 $backBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(55, 55, 55))
                 try { $g.FillEllipse($backBrush, 0, 0, 15, 15) } finally { $backBrush.Dispose() }
 
+                # バーが 3 本のときは、ラベルを 1px 上げて場所を空ける
+                $labelTop = if ($showModelBar) { -6 } else { -5 }
                 $font = [System.Drawing.Font]::new('Segoe UI', 5.5, [System.Drawing.FontStyle]::Bold)
                 try {
-                    $g.DrawString($label, $font, [System.Drawing.Brushes]::White, [System.Drawing.RectangleF]::new(0, -5, 16, 16), $fmt)
+                    $g.DrawString($label, $font, [System.Drawing.Brushes]::White, [System.Drawing.RectangleF]::new(0, $labelTop, 16, 16), $fmt)
                 } finally { $font.Dispose() }
 
-                Add-UsageBarSegment $g 9.5 $fiveHourPercent $stale
-                Add-UsageBarSegment $g 12.5 $sevenDayPercent $stale
+                if ($showModelBar) {
+                    Add-UsageBarSegment $g 7.5 $fiveHourPercent $stale
+                    Add-UsageBarSegment $g 10.5 $sevenDayPercent $stale
+                    Add-UsageBarSegment $g 13.5 $modelWeekPercent $stale
+                } else {
+                    Add-UsageBarSegment $g 9.5 $fiveHourPercent $stale
+                    Add-UsageBarSegment $g 12.5 $sevenDayPercent $stale
+                }
             } else {
                 # 単一プロファイル: 背景色で逼迫度、中央に%数字
                 $text = if ($null -eq $percent) { '?' }
@@ -806,7 +842,9 @@ function Update-TrayUi($ctx) {
     # アイコン差し替え(旧ハンドルは破棄)。リセット時刻を過ぎた前回値はバーに出さない
     $fiveHourPct = if ($null -ne $state.Model) { Get-EffectiveUtilization $state.Model.FiveHour $now } else { $null }
     $sevenDayPct = if ($null -ne $state.Model) { Get-EffectiveUtilization $state.Model.SevenDay $now } else { $null }
-    $newBundle = New-UsageIcon (Get-DisplayPercent $state.Model) $state.IsStale $ctx.Label $fiveHourPct $sevenDayPct
+    $modelPct = Get-ModelWeekPercent $state.Model $now
+    $showModelBar = @(Get-ModelWindows $state.Model).Count -gt 0
+    $newBundle = New-UsageIcon (Get-DisplayPercent $state.Model) $state.IsStale $ctx.Label $fiveHourPct $sevenDayPct $modelPct $showModelBar
     $ctx.NotifyIcon.Icon = $newBundle.Icon
     Remove-UsageIcon $ctx.IconBundle
     $ctx.IconBundle = $newBundle

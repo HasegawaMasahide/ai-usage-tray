@@ -165,6 +165,44 @@ Describe 'Get-DisplayPercent' {
         Get-DisplayPercent ([pscustomobject]@{ FiveHour = $null; SevenDay = $null }) | Should -BeNullOrEmpty
         Get-DisplayPercent $null | Should -BeNullOrEmpty
     }
+    It 'モデル別の週間枠(Fable など)も含めて最大を返す' {
+        $model = [pscustomobject]@{
+            FiveHour = [pscustomobject]@{ Utilization = 8.0 }
+            SevenDay = [pscustomobject]@{ Utilization = 56.0 }
+            Others   = @([pscustomobject]@{ Label = '週間 (Fable)'; Utilization = 100.0 })
+        }
+        Get-DisplayPercent $model | Should -Be 100.0
+    }
+}
+
+Describe 'Get-WindowShortLabel' {
+    It '週間 (モデル名) からモデル名だけを取り出す' {
+        Get-WindowShortLabel '週間 (Fable)' | Should -Be 'Fable'
+        Get-WindowShortLabel '週間 (Claude Design)' | Should -Be 'Claude Design'
+    }
+    It '形が違えばそのまま返す' {
+        Get-WindowShortLabel 'Fable' | Should -Be 'Fable'
+    }
+}
+
+Describe 'Get-ModelWeekPercent' {
+    BeforeAll {
+        $script:mwNow = [DateTimeOffset]::new([datetime]::Today.AddHours(12))
+    }
+    It 'モデル別の週間枠のうち最大を返し、リセット時刻を過ぎた枠は除く' {
+        $model = [pscustomobject]@{
+            FiveHour = $null; SevenDay = $null
+            Others   = @(
+                [pscustomobject]@{ Label = '週間 (Fable)'; Utilization = 40.0; ResetsAt = $script:mwNow.AddDays(1) },
+                [pscustomobject]@{ Label = '週間 (Opus)'; Utilization = 90.0; ResetsAt = $script:mwNow.AddHours(-1) }
+            )
+        }
+        Get-ModelWeekPercent $model $script:mwNow | Should -Be 40.0
+    }
+    It 'モデル別の枠が無ければ null' {
+        Get-ModelWeekPercent ([pscustomobject]@{ FiveHour = $null; SevenDay = $null; Others = @() }) $script:mwNow | Should -BeNullOrEmpty
+        Get-ModelWeekPercent $null $script:mwNow | Should -BeNullOrEmpty
+    }
 }
 
 Describe 'ConvertFrom-UsageResetText' {
@@ -374,6 +412,14 @@ Describe 'Get-TooltipText / Get-TooltipBody' {
         $m = [pscustomobject]@{ FiveHour = [pscustomobject]@{ Utilization = 0.0; ResetsAt = $null }; SevenDay = $null }
         Get-TooltipText $m $script:noon $null | Should -Be '5h 0% | 週 ?'
     }
+    It 'モデル別の週間枠はモデル名で続けて出す' {
+        $m = [pscustomobject]@{
+            FiveHour = $script:model.FiveHour
+            SevenDay = $script:model.SevenDay
+            Others   = @([pscustomobject]@{ Label = '週間 (Fable)'; Utilization = 100.0; ResetsAt = $script:noon.AddHours(3) })
+        }
+        Get-TooltipText $m $script:noon $null | Should -Be '5h 10% → 14:00 | 週 90% → 15:00 | Fable 100% → 15:00'
+    }
     It 'stale 時は時点を付け、リセット時刻を過ぎた枠は リセット済' {
         $m = [pscustomobject]@{
             FiveHour = [pscustomobject]@{ Utilization = 55.0; ResetsAt = $script:noon.AddMinutes(-10) }
@@ -432,6 +478,14 @@ Describe 'Get-ThresholdNotifications' {
     }
     It 'providerLabel が本文に入る' {
         (Get-ThresholdNotifications (New-Model 10 96) @{} @(95) 'Codex').Messages[0] | Should -Match '^Codex 週間枠'
+    }
+    It 'モデル別の週間枠も閾値ごとに 1 回だけ通知する' {
+        $m = New-Model 10 50
+        $m | Add-Member -NotePropertyName Others -NotePropertyValue @([pscustomobject]@{ Label = '週間 (Fable)'; Utilization = 100.0 })
+        $r1 = Get-ThresholdNotifications $m @{} @(80, 95)
+        @($r1.Messages).Count | Should -Be 2
+        $r1.Messages[1] | Should -Be 'Claude 週間 (Fable)が 95% を超えました（現在 100%）'
+        @((Get-ThresholdNotifications $m $r1.State @(80, 95)).Messages).Count | Should -Be 0
     }
 }
 
@@ -557,6 +611,21 @@ Describe 'New-UsageIcon / Add-UsageBarSegment' {
             { Remove-UsageIcon $bundle } | Should -Not -Throw
         }
         { Remove-UsageIcon $null } | Should -Not -Throw
+    }
+    It 'モデル別の枠があれば 3 本目のバーを描く' {
+        $with = New-UsageIcon 100 $false 'CO' 8 56 100 $true
+        $without = New-UsageIcon 56 $false 'CO' 8 56 $null $false
+        try {
+            # 3 本目(y=13.5〜15.5)の右端: 100% なら赤で塗られる
+            $px = $with.Bitmap.GetPixel(13, 14)
+            $px.R | Should -BeGreaterThan 150
+            $px.G | Should -BeLessThan 80
+            # 2 本のときは同じ位置に赤は無い
+            $without.Bitmap.GetPixel(13, 14).R | Should -BeLessThan 150
+        } finally {
+            Remove-UsageIcon $with
+            Remove-UsageIcon $without
+        }
     }
     It 'stale でも前回値があればグレーで描く' {
         $bmp = [System.Drawing.Bitmap]::new(16, 16)
