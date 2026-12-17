@@ -211,28 +211,41 @@ function Format-ResetTime([DateTimeOffset]$resetsAt, [DateTimeOffset]$now) {
     return $local.ToString('M/d HH:mm')
 }
 
+# ツールチップは 1 枠 1 行にし、枠の名前の後ろをタブで区切って列を揃える。
+# トレイのツールチップは Segoe UI(プロポーショナル)なので空白では揃わないが、タブは揃う(実機で確認)。
+# 数字は等幅なので、桁の少ない%は figure space(U+2007、数字 1 文字と同じ幅)で右に寄せる。
+#   5時間	  6% → 23:00
+#   週間	 63% → 12/21 05:00
+#   Fable	100% → 12/21 05:00
+
+function Format-TooltipPercent($utilization) {
+    $digits = [string][Math]::Round($utilization)
+    ([string][char]0x2007) * [Math]::Max(0, 3 - $digits.Length) + $digits + '%'
+}
+
 function Get-TooltipText($model, [DateTimeOffset]$now, $staleSince) {
     $defs = @(
-        @{ Label = '5h'; Window = $model.FiveHour },
-        @{ Label = '週'; Window = $model.SevenDay }
+        @{ Label = '5時間'; Window = $model.FiveHour },
+        @{ Label = '週間'; Window = $model.SevenDay }
     )
     foreach ($o in Get-ModelWindows $model) { $defs += @{ Label = (Get-WindowShortLabel $o.Label); Window = $o } }
-    $parts = foreach ($def in $defs) {
+    $lines = foreach ($def in $defs) {
         $w = $def.Window
-        if ($null -eq $w -or $null -eq $w.Utilization) {
-            '{0} ?' -f $def.Label
+        $value = if ($null -eq $w -or $null -eq $w.Utilization) {
+            '?'
         } elseif ($null -eq $w.ResetsAt) {
-            '{0} {1}%' -f $def.Label, [Math]::Round($w.Utilization)
+            Format-TooltipPercent $w.Utilization
         } elseif ($null -ne $staleSince -and $w.ResetsAt -le $now) {
             # 前回値のリセット時刻を過ぎている: 古い%を出すと誤解を招くので出さない
-            '{0} リセット済' -f $def.Label
+            'リセット済'
         } else {
-            '{0} {1}% → {2}' -f $def.Label, [Math]::Round($w.Utilization), (Format-ResetTime $w.ResetsAt $now)
+            '{0} → {1}' -f (Format-TooltipPercent $w.Utilization), (Format-ResetTime $w.ResetsAt $now)
         }
+        "{0}`t{1}" -f $def.Label, $value
     }
-    $text = $parts -join ' | '
+    $text = $lines -join "`n"
     if ($null -ne $staleSince) {
-        $text += ' ({0}時点)' -f ([DateTimeOffset]$staleSince).ToLocalTime().ToString('HH:mm')
+        $text += "`n({0}時点)" -f ([DateTimeOffset]$staleSince).ToLocalTime().ToString('HH:mm')
     }
     if ($text.Length -gt 127) { $text = $text.Substring(0, 127) }
     $text
@@ -246,13 +259,14 @@ function Get-TooltipBody($state, [DateTimeOffset]$now) {
     }
     # 取得に失敗しても前回値(再起動をまたいだキャッシュを含む)は消さずに見せる
     $text = Get-TooltipText $state.Model $now $staleSince
-    if ($null -ne $state.ErrorText) { $text += ' ※' + $state.ErrorText }
+    if ($null -ne $state.ErrorText) { $text += "`n※" + $state.ErrorText }
     $text
 }
 
 function Get-TooltipPrefix([string]$name) {
+    # アカウント名は 1 行目に単独で出す
     if ([string]::IsNullOrEmpty($name)) { return '' }
-    '[{0}] ' -f $name
+    "[{0}]`n" -f $name
 }
 
 function Format-DetailLine([string]$label, $window, [DateTimeOffset]$now) {

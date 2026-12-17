@@ -397,46 +397,79 @@ Describe 'ConvertTo-UsageModelFromCodex' {
     }
 }
 
+Describe 'Format-TooltipPercent' {
+    BeforeAll { $script:fs = [string][char]0x2007 }
+    It '3 桁に満たない%は figure space で右に寄せる' {
+        Format-TooltipPercent 6.0 | Should -Be ($script:fs * 2 + '6%')
+        Format-TooltipPercent 63.0 | Should -Be ($script:fs + '63%')
+        Format-TooltipPercent 100.0 | Should -Be '100%'
+    }
+    It '小数は丸める' {
+        Format-TooltipPercent 12.4 | Should -Be ($script:fs + '12%')
+    }
+}
+
+Describe 'Get-TooltipPrefix' {
+    It 'アカウント名を 1 行目に単独で出す' {
+        Get-TooltipPrefix 'company' | Should -Be "[company]`n"
+    }
+    It '名前が無ければ何も付けない' {
+        Get-TooltipPrefix $null | Should -Be ''
+    }
+}
+
 Describe 'Get-TooltipText / Get-TooltipBody' {
     BeforeAll {
+        $script:fs = [string][char]0x2007
         $script:noon = [DateTimeOffset]::new([datetime]::Today.AddHours(12))
         $script:model = [pscustomobject]@{
             FiveHour = [pscustomobject]@{ Utilization = 10.0; ResetsAt = $script:noon.AddHours(2) }
             SevenDay = [pscustomobject]@{ Utilization = 90.0; ResetsAt = $script:noon.AddHours(3) }
         }
     }
-    It '両ウィンドウの%とリセット時刻を出す' {
-        Get-TooltipText $script:model $script:noon $null | Should -Be '5h 10% → 14:00 | 週 90% → 15:00'
+    It '1 枠 1 行で、枠の名前の後ろをタブで区切る' {
+        Get-TooltipText $script:model $script:noon $null |
+            Should -Be "5時間`t$($script:fs)10% → 14:00`n週間`t$($script:fs)90% → 15:00"
     }
     It 'リセット時刻が無ければ%だけ出す' {
         $m = [pscustomobject]@{ FiveHour = [pscustomobject]@{ Utilization = 0.0; ResetsAt = $null }; SevenDay = $null }
-        Get-TooltipText $m $script:noon $null | Should -Be '5h 0% | 週 ?'
+        Get-TooltipText $m $script:noon $null | Should -Be "5時間`t$($script:fs * 2)0%`n週間`t?"
     }
-    It 'モデル別の週間枠はモデル名で続けて出す' {
+    It 'モデル別の週間枠はモデル名の行で続けて出す' {
         $m = [pscustomobject]@{
             FiveHour = $script:model.FiveHour
             SevenDay = $script:model.SevenDay
             Others   = @([pscustomobject]@{ Label = '週間 (Fable)'; Utilization = 100.0; ResetsAt = $script:noon.AddHours(3) })
         }
-        Get-TooltipText $m $script:noon $null | Should -Be '5h 10% → 14:00 | 週 90% → 15:00 | Fable 100% → 15:00'
+        Get-TooltipText $m $script:noon $null |
+            Should -Be "5時間`t$($script:fs)10% → 14:00`n週間`t$($script:fs)90% → 15:00`nFable`t100% → 15:00"
     }
-    It 'stale 時は時点を付け、リセット時刻を過ぎた枠は リセット済' {
+    It 'stale 時は最終行に時点を付け、リセット時刻を過ぎた枠は リセット済' {
         $m = [pscustomobject]@{
             FiveHour = [pscustomobject]@{ Utilization = 55.0; ResetsAt = $script:noon.AddMinutes(-10) }
             SevenDay = [pscustomobject]@{ Utilization = 90.0; ResetsAt = $script:noon.AddHours(2) }
         }
         $stale = $script:noon.AddHours(-1)
         Get-TooltipText $m $script:noon $stale |
-            Should -Be ('5h リセット済 | 週 90% → 14:00 (' + $stale.ToLocalTime().ToString('HH:mm') + '時点)')
+            Should -Be ("5時間`tリセット済`n週間`t$($script:fs)90% → 14:00`n(" + $stale.ToLocalTime().ToString('HH:mm') + '時点)')
     }
     It 'モデルが無くエラーがあればエラー文だけ' {
         Get-TooltipBody @{ Model = $null; LastSuccess = $null; IsStale = $true; ErrorText = 'err' } $script:noon | Should -Be 'err'
     }
-    It '前回値があればエラー時も数字を残す' {
+    It '前回値があればエラー時も数字を残し、エラー文は最終行に出す' {
         $last = $script:noon.AddHours(-1)
         $state = @{ Model = $script:model; LastSuccess = $last; IsStale = $true; ErrorText = 'e' }
         Get-TooltipBody $state $script:noon |
-            Should -Be ('5h 10% → 14:00 | 週 90% → 15:00 (' + $last.ToLocalTime().ToString('HH:mm') + '時点) ※e')
+            Should -Be ("5時間`t$($script:fs)10% → 14:00`n週間`t$($script:fs)90% → 15:00`n(" + $last.ToLocalTime().ToString('HH:mm') + "時点)`n※e")
+    }
+    It 'アカウント名・3 枠・時点・エラー文を合わせても 127 文字に収まる' {
+        $m = [pscustomobject]@{
+            FiveHour = $script:model.FiveHour
+            SevenDay = [pscustomobject]@{ Utilization = 90.0; ResetsAt = $script:noon.AddDays(3) }
+            Others   = @([pscustomobject]@{ Label = '週間 (Fable)'; Utilization = 100.0; ResetsAt = $script:noon.AddDays(3) })
+        }
+        $state = @{ Model = $m; LastSuccess = $script:noon.AddHours(-1); IsStale = $true; ErrorText = '使用率を取得できません: Not logged in' }
+        ((Get-TooltipPrefix 'company') + (Get-TooltipBody $state $script:noon)).Length | Should -BeLessOrEqual 127
     }
 }
 
