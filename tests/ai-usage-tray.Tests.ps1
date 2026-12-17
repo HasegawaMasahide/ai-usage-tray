@@ -217,6 +217,32 @@ Describe 'ConvertFrom-ClaudeUsageText' {
     It '小数の%も読む' {
         (ConvertFrom-ClaudeUsageText 'Current session: 12.5% used' $script:now).FiveHour.Utilization | Should -Be 12.5
     }
+    It '使用率とリセット時刻の間に経過の項目が挟まっても読む(2026-12 時点の書式)' {
+        $now = [DateTimeOffset]::new([datetime]::new(2026, 12, 16, 20, 40, 0), [timespan]::FromHours(9))
+        $text = @'
+You are currently using your subscription to power your Claude Code usage
+
+Current session: 3% used · 16m of 5h · resets Dec 17, 1:20am (Asia/Tokyo)
+Current week (all models): 21% used · day 3 of 7 · resets Dec 21, 5am (Asia/Tokyo)
+Current week (Fable): 19% used · resets Dec 21, 5am (Asia/Tokyo)
+
+What's contributing to your usage?
+Last 24h · 1419 requests · 5 sessions
+'@
+        $model = ConvertFrom-ClaudeUsageText $text $now
+        $model.FiveHour.Utilization | Should -Be 3
+        $model.FiveHour.ResetsAt | Should -Be ([DateTimeOffset]::new([datetime]::new(2026, 12, 17, 1, 20, 0), [timespan]::FromHours(9)))
+        $model.SevenDay.Utilization | Should -Be 21
+        $model.SevenDay.ResetsAt | Should -Be ([DateTimeOffset]::new([datetime]::new(2026, 12, 21, 5, 0, 0), [timespan]::FromHours(9)))
+        @($model.Others).Count | Should -Be 1
+        $model.Others[0].Label | Should -Be '週間 (Fable)'
+        $model.Others[0].Utilization | Should -Be 19
+    }
+    It '経過の項目だけでリセット時刻が無い行も読む' {
+        $model = ConvertFrom-ClaudeUsageText 'Current session: 0% used · 0m of 5h' $script:now
+        $model.FiveHour.Utilization | Should -Be 0
+        $model.FiveHour.ResetsAt | Should -BeNullOrEmpty
+    }
     It '使用率の行が無ければ null' {
         ConvertFrom-ClaudeUsageText 'Not logged in · Please run /login' $script:now | Should -BeNullOrEmpty
     }

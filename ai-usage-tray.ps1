@@ -276,6 +276,10 @@ function Get-ThresholdNotifications($model, [hashtable]$notified, [double[]]$thr
 #   Current week (all models): 41% used · resets Sep 28, 4pm (Asia/Tokyo)
 #   Current week (Fable): 15% used · resets Sep 28, 4pm (Asia/Tokyo)
 #   Current session: 0% used          ← 枠が始まっていないとリセット時刻は出ない
+# 2026-12 時点では、使用率とリセット時刻の間に経過の項目が挟まる:
+#   Current session: 3% used · 16m of 5h · resets Dec 17, 1:20am (Asia/Tokyo)
+#   Current week (all models): 21% used · day 3 of 7 · resets Dec 21, 5am (Asia/Tokyo)
+# 挟まる項目は今後も増減しうるので、"used" より後ろは "resets ..." だけを探して読む。
 
 function New-ZonedTime($tz, [int]$year, [int]$month, [int]$day, [int]$hour, [int]$minute) {
     $dt = [datetime]::new($year, $month, $day, $hour, $minute, 0, [DateTimeKind]::Unspecified)
@@ -315,7 +319,8 @@ function ConvertFrom-UsageResetText([string]$text, [DateTimeOffset]$now) {
 }
 
 function ConvertFrom-ClaudeUsageText([string]$text, [DateTimeOffset]$now) {
-    $pattern = '^Current (?<kind>session|week)(?:\s*\((?<scope>[^)]+)\))?\s*:\s*(?<pct>\d+(?:\.\d+)?)%\s*used(?:\s*[·•|-]\s*resets\s+(?<reset>.+))?$'
+    $pattern = '^Current (?<kind>session|week)(?:\s*\((?<scope>[^)]+)\))?\s*:\s*(?<pct>\d+(?:\.\d+)?)%\s*used(?<rest>.*)$'
+    $resetPattern = '[·•|-]\s*resets\s+(?<reset>.+)$'
     $fiveHour = $null
     $sevenDay = $null
     $others = @()
@@ -323,7 +328,8 @@ function ConvertFrom-ClaudeUsageText([string]$text, [DateTimeOffset]$now) {
         $m = [regex]::Match($line.Trim(), $pattern, 'IgnoreCase')
         if (-not $m.Success) { continue }
         $pct = [double]::Parse($m.Groups['pct'].Value, [cultureinfo]::InvariantCulture)
-        $resets = if ($m.Groups['reset'].Success) { ConvertFrom-UsageResetText $m.Groups['reset'].Value $now } else { $null }
+        $rm = [regex]::Match($m.Groups['rest'].Value, $resetPattern, 'IgnoreCase')
+        $resets = if ($rm.Success) { ConvertFrom-UsageResetText $rm.Groups['reset'].Value $now } else { $null }
         if ($m.Groups['kind'].Value -ieq 'session') {
             if ($null -eq $fiveHour) { $fiveHour = [pscustomobject]@{ Utilization = $pct; ResetsAt = $resets } }
         } elseif (-not $m.Groups['scope'].Success -or $m.Groups['scope'].Value -ieq 'all models') {
